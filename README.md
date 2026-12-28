@@ -376,6 +376,37 @@ Authorization: Bearer <MUSE2API_KEY>
 
 **English:** Each account can use its own HTTP proxy with optional Basic authentication or a SOCKS5 proxy with optional username/password authentication. Select **Use a proxy**, paste a full URL such as `socks5://your-user:your-password@proxy.example.com:1080`, and click **Test connection** immediately. Saving and reopening are not required. Tests of a different unsaved route leave the saved route, account health and saved test status unchanged. Testing the exact saved configuration updates its connectivity record; click **Save** separately to apply the route. Manual credential fields remain optional. Credentials in the URL take precedence; percent-encode special characters. Both `socks5://` and `socks5h://` proxy origins are accepted, and target hostnames are resolved by the proxy. HTTPS sites are supported; HTTPS proxy endpoints, VLESS/VMess and subscription URLs are not supported directly. The proxy address must be reachable from the deployment server. A proxy failure never falls back to direct access. Unconfigured accounts retain their existing network behavior. Active accounts cannot change proxies (HTTP 409); the next request recreates the context after a saved change. Keep the password blank only to preserve it with an unchanged server and username. Neither API responses nor logs expose it. Saving the exact configuration may adopt a server-observed result from the last five minutes in the same process, bound to the account, route, credentials and cookies. Changed/expired inputs never inherit success, and failed results remain failed. The test API accepts an optional `{"proxy":{"server":"socks5://your-user:your-password@proxy.example.com:1080"}}` body for a draft test; an empty body retains saved-proxy testing. The proxy test reports connectivity, egress IP and Muse session status separately; it does not prove generation capability or replace the account's browser test.
 
+### 代理池导入、自动分配与轮换 / Proxy pool
+
+账号池页新增「代理池」卡片。每行粘贴一个代理，支持 `标签 | 完整代理链接` 或只粘贴链接：
+
+```text
+US-1 | http://user:password@proxy-us.example.com:8080
+JP-1 | socks5h://user:password@proxy-jp.example.com:1080
+```
+
+导入后可以点击 **自动分配未配置账号**，系统按“一个代理节点对应一个账号”的方式分配，优先使用未占用、健康且使用次数较少的节点。勾选 **导入后自动分配** 时，新导入且没有显式设置代理的账号也会自动绑定空闲节点。账号原有手动代理不会被自动分配覆盖；需要重新分配时使用 **重新均衡**，仍会保留手动代理。
+
+每个绑定账号会保存 `proxy_pool_id`，因此代理池文件与账号代理配置可以对应起来。代理节点发生连接失败、认证失败或浏览器上下文创建失败时，节点进入冷却（默认 10 分钟，连续失败指数退避，最长 1 小时），下一次生成请求会优先换到未占用的健康节点；没有可用节点时不会回退直连。成功使用代理或通过代理测试会清除冷却。
+
+代理池 API（均需鉴权）：
+
+```http
+GET    /admin/proxy-pool
+POST   /admin/proxy-pool/import
+POST   /admin/proxy-pool/assign
+DELETE /admin/proxy-pool/{proxy_id}
+POST   /admin/accounts/{account_id}/proxy/rotate
+```
+
+导入请求示例：
+
+```json
+{"text":"US-1 | http://user:password@proxy.example.com:8080","auto_assign":true}
+```
+
+`assign` 请求支持 `only_missing`、`allow_share` 和 `overwrite_manual`。默认不允许共享节点；`overwrite_manual=false` 时不会覆盖手动代理。删除仍被账号绑定的节点会返回 409，避免意外恢复默认网络。
+
 ---
 
 所有受保护接口均需在 Header 中携带：

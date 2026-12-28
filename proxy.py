@@ -46,6 +46,33 @@ def split_proxy_url(value: dict) -> dict:
         raise ValueError("Invalid proxy URL; use http://user:password@host:port or socks5://user:password@host:port") from None
 
 
+def parse_proxy_pool_text(text: str) -> list[dict]:
+    """Parse one proxy per line; an optional ``label |`` prefix is supported."""
+    items = []
+    for line_no, raw in enumerate((text or "").splitlines(), 1):
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        label = ""
+        if "|" in line:
+            left, right = line.split("|", 1)
+            if not left.strip() or not right.strip():
+                raise ValueError(f"代理池第 {line_no} 行格式无效")
+            label, line = left.strip(), right.strip()
+        try:
+            parsed = split_proxy_url({"server": line})
+            server = normalize_server(parsed["server"])
+        except ValueError:
+            raise ValueError(f"代理池第 {line_no} 行格式无效") from None
+        items.append({
+            "label": label,
+            "server": server,
+            "username": parsed.get("username", ""),
+            "password": parsed.get("password", ""),
+        })
+    return items
+
+
 def public_proxy(proxy: dict | None) -> dict | None:
     if not proxy:
         return None

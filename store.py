@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as _dt
+import hashlib
 import json
 import os
 import re
@@ -173,6 +174,26 @@ class Store:
                 a["expires_at"] = account_expiry(
                     ce, a.get("expiry_anchor") or a.get("created_at"))
         self.tasks: dict[str, dict] = _read(cfg.tasks_file, {})
+        raw_pool = _read(cfg.proxy_pool_file, [])
+        self.proxy_pool: list[dict] = raw_pool if isinstance(raw_pool, list) else []
+        for entry in self.proxy_pool:
+            if not isinstance(entry, dict):
+                continue
+            entry.setdefault("id", "px_" + uuid.uuid4().hex[:12])
+            entry.setdefault("label", "")
+            entry.setdefault("username", "")
+            entry.setdefault("password", "")
+            entry.setdefault("enabled", True)
+            entry.setdefault("created_at", int(time.time()))
+            entry.setdefault("last_used", None)
+            entry.setdefault("use_count", 0)
+            entry.setdefault("fail_count", 0)
+            entry.setdefault("cooldown_until", 0)
+            entry.setdefault("last_error", "")
+            entry.setdefault("last_ok", None)
+            entry.setdefault("last_checked_at", None)
+        self.proxy_pool = [p for p in self.proxy_pool
+                           if isinstance(p, dict) and p.get("server")]
         self.seed_video_history_from_tasks()
 
     # ---------- 账号 ----------
@@ -238,6 +259,304 @@ class Store:
             self.accounts = [a for a in self.accounts if a["id"] != aid]
             _write(self.cfg.accounts_file, self.accounts)
             return len(self.accounts) != n
+
+    # ---------- 代理池 ----------
+    def _write_proxy_pool(self):
+        _write(self.cfg.proxy_pool_file, self.proxy_pool)
+
+    @staticmethod
+    def _pool_proxy(entry: dict) -> dict:
+        return {"server": entry["server"], "username": entry.get("username", ""),
+                "password": entry.get("password", "")}
+
+    @staticmethod
+    def _pool_identity(server: str, username: str = "") -> tuple[str, str]:
+        return str(server or "").strip().lower(), str(username or "")
+
+    def list_proxy_pool(self) -> dict:
+        with _LOCK:
+            now = int(time.time())
+            assignments: dict[str, list[dict]] = {}
+            for account in self.accounts:
+                pid = account.get("proxy_pool_id")
+                if pid:
+                    assignments.setdefault(pid, []).append({
+                        "id": account["id"],
+                        "label": account.get("label") or account["id"],
+                        "enabled": bool(account.get("enabled", True)),
+                    })
+            proxies = []
+            for entry in self.proxy_pool:
+                cooldown_left = max(0, int(entry.get("cooldown_until") or 0) - now)
+                healthy = bool(entry.get("enabled", True)) and cooldown_left == 0
+                proxies.append({
+                    "id": entry["id"],
+                    "label": entry.get("label") or entry["id"],
+                    "server": entry.get("server", ""),
+                    "username": entry.get("username", ""),
+                    "has_password": bool(entry.get("password")),
+                    "enabled": bool(entry.get("enabled", True)),
+                    "created_at": entry.get("created_at"),
+                    "last_used": entry.get("last_used"),
+                    "use_count": int(entry.get("use_count") or 0),
+                    "fail_count": int(entry.get("fail_count") or 0),
+                    "cooldown_until": int(entry.get("cooldown_until") or 0),
+                    "cooldown_left": cooldown_left,
+                    "last_error": entry.get("last_error") or "",
+                    "last_ok": entry.get("last_ok"),
+                    "last_checked_at": entry.get("last_checked_at"),
+                    "healthy": healthy,
+                    "assigned_accounts": assignments.get(entry["id"], []),
+                })
+            stats = {
+                "total": len(proxies),
+                "enabled": sum(1 for p in proxies if p["enabled"]),
+                "healthy": sum(1 for p in proxies if p["healthy"]),
+                "cooling": sum(1 for p in proxies if p["cooldown_left"] > 0),
+                "assigned": sum(1 for p in proxies if p["assigned_accounts"]),
+            }
+            return {"proxies": proxies, "stats": stats}
+
+    def import_proxy_pool(self, items: list[dict]) -> dict:
+        with _LOCK:
+            by_key = {self._pool_identity(p.get("server"), p.get("username")): p
+                      for p in self.proxy_pool}
+            added = updated = 0
+            now = int(time.time())
+            for item in items:
+                server = str(item.get("server") or "").strip()
+                username = str(item.get("username") or "")
+                password = str(item.get("password") or "")
+                label = str(item.get("label") or "").strip()
+                if not server:
+                    continue
+                key = self._pool_identity(server, username)
+                existing = by_key.get(key)
+                if existing:
+                    changed = False
+                    if password and existing.get("password") != password:
+                        existing["password"] = password
+                        changed = True
+                    if label and existing.get("label") != label:
+                        existing["label"] = label
+                        changed = True
+                    if not existing.get("enabled", True):
+                        existing["enabled"] = True
+                        changed = True
+                    if int(existing.get("cooldown_until") or 0) > now:
+                        existing["cooldown_until"] = 0
+                        existing["last_error"] = ""
+                        changed = True
+                    if changed:
+                        updated += 1
+                    continue
+                entry = {
+                    "id": "px_" + uuid.uuid4().hex[:12],
+                    "label": label or f"proxy-{len(self.proxy_pool) + 1}",
+                    "server": server,
+                    "username": username,
+                    "password": password,
+                    "enabled": True,
+                    "created_at": now,
+                    "last_used": None,
+                    "use_count": 0,
+                    "fail_count": 0,
+                    "cooldown_until": 0,
+                    "last_error": "",
+                    "last_ok": None,
+                    "last_checked_at": None,
+                }
+                self.proxy_pool.append(entry)
+                by_key[key] = entry
+                added += 1
+            self._write_proxy_pool()
+            return {"added": added, "updated": updated, "total": len(self.proxy_pool)}
+
+    def _assign_pool_proxy(self, account: dict, entry: dict, now: int):
+        account["proxy"] = self._pool_proxy(entry)
+        account["proxy_pool_id"] = entry["id"]
+        account["ok"] = None
+        account["checked_at"] = 0
+        account["last_keepalive"] = 0
+        account["synced_at"] = 0
+        account["proxy_status"] = {}
+        account["note"] = "代理池已分配，请重新测试"
+        if self.is_region_video_reason(str(account.get("video_cooldown_reason") or "")):
+            account["video_cooldown_until"] = 0
+            account["video_cooldown_reason"] = ""
+            account["video_cooldown_cleared_at"] = now
+        entry["last_used"] = now
+        entry["use_count"] = int(entry.get("use_count") or 0) + 1
+
+    def assign_proxy_pool(self, *, only_missing: bool = True,
+                          overwrite_manual: bool = False,
+                          allow_share: bool = False,
+                          account_ids: set[str] | list[str] | None = None,
+                          exclude_ids: set[str] | list[str] | None = None) -> dict:
+        """Assign healthy pool routes; default keeps one account per exit."""
+        with _LOCK:
+            now = int(time.time())
+            wanted = set(account_ids) if account_ids is not None else None
+            excluded = set(exclude_ids or ())
+            targets = []
+            for account in self.accounts:
+                if not account.get("cookies"):
+                    continue
+                if wanted is not None and account["id"] not in wanted:
+                    continue
+                if account["id"] in excluded:
+                    continue
+                if only_missing:
+                    if account.get("proxy"):
+                        continue
+                elif (account.get("proxy") and not account.get("proxy_pool_id")
+                      and not overwrite_manual):
+                    continue
+                targets.append(account)
+            if not targets:
+                return {"assigned": 0, "unchanged": 0, "unassigned": 0, "details": []}
+
+            target_ids = {a["id"] for a in targets}
+            used: set[str] = set()
+            for account in self.accounts:
+                if account["id"] in target_ids:
+                    continue
+                pid = account.get("proxy_pool_id")
+                if pid:
+                    used.add(pid)
+            candidates = [p for p in self.proxy_pool
+                          if p.get("enabled", True)
+                          and int(p.get("cooldown_until") or 0) <= now]
+            assigned = unchanged = 0
+            details = []
+            pool_changed = False
+            for account in targets:
+                choices = [p for p in candidates
+                           if allow_share or p["id"] not in used]
+                if not choices:
+                    continue
+                entry = min(choices, key=lambda p: (
+                    1 if p["id"] in used else 0,
+                    int(p.get("fail_count") or 0),
+                    int(p.get("use_count") or 0),
+                    float(p.get("last_used") or 0),
+                    int(p.get("created_at") or 0),
+                ))
+                same = (account.get("proxy_pool_id") == entry["id"]
+                        and (account.get("proxy") or {}) == self._pool_proxy(entry))
+                if same:
+                    unchanged += 1
+                else:
+                    self._assign_pool_proxy(account, entry, now)
+                    pool_changed = True
+                    assigned += 1
+                used.add(entry["id"])
+                details.append({"account_id": account["id"], "proxy_id": entry["id"]})
+            if assigned:
+                _write(self.cfg.accounts_file, self.accounts)
+            if pool_changed:
+                self._write_proxy_pool()
+            return {"assigned": assigned, "unchanged": unchanged,
+                    "unassigned": len(targets) - assigned - unchanged,
+                    "details": details}
+
+    def rotate_account_proxy(self, aid: str,
+                             exclude_pids: set[str] | list[str] | None = None) -> dict:
+        with _LOCK:
+            account = next((a for a in self.accounts if a["id"] == aid), None)
+            if not account:
+                return {"rotated": False, "reason": "account_not_found"}
+            current = account.get("proxy_pool_id")
+            if not current:
+                return {"rotated": False, "reason": "account_not_in_pool"}
+            now = int(time.time())
+            blocked = set(exclude_pids or ()) | {current}
+            other_assigned = {a.get("proxy_pool_id") for a in self.accounts
+                              if a["id"] != aid and a.get("proxy_pool_id")}
+            candidates = [p for p in self.proxy_pool
+                          if p.get("enabled", True)
+                          and int(p.get("cooldown_until") or 0) <= now
+                          and p["id"] not in blocked
+                          and p["id"] not in other_assigned]
+            if not candidates:
+                return {"rotated": False, "reason": "no_available_proxy",
+                        "from_proxy_id": current}
+            entry = min(candidates, key=lambda p: (
+                int(p.get("fail_count") or 0),
+                int(p.get("use_count") or 0),
+                float(p.get("last_used") or 0),
+                int(p.get("created_at") or 0),
+            ))
+            self._assign_pool_proxy(account, entry, now)
+            _write(self.cfg.accounts_file, self.accounts)
+            self._write_proxy_pool()
+            return {"rotated": True, "from_proxy_id": current,
+                    "to_proxy_id": entry["id"], "account": self.public_account(account)}
+
+    def record_proxy_failure(self, aid: str, reason: str = "") -> dict | None:
+        with _LOCK:
+            account = next((a for a in self.accounts if a["id"] == aid), None)
+            pid = account.get("proxy_pool_id") if account else None
+            entry = next((p for p in self.proxy_pool if p["id"] == pid), None)
+            if not entry:
+                return None
+            now = int(time.time())
+            entry["fail_count"] = int(entry.get("fail_count") or 0) + 1
+            base = max(30, int(getattr(self.cfg, "proxy_pool_cooldown", 600) or 600))
+            cooldown = min(3600, base * (2 ** min(entry["fail_count"] - 1, 3)))
+            entry["cooldown_until"] = max(int(entry.get("cooldown_until") or 0), now + cooldown)
+            entry["last_error"] = str(reason or "")[:240]
+            entry["last_ok"] = False
+            entry["last_checked_at"] = now
+            self._write_proxy_pool()
+            return {"proxy_id": pid, "cooldown_until": entry["cooldown_until"],
+                    "fail_count": entry["fail_count"]}
+
+    def record_proxy_success(self, aid: str) -> bool:
+        with _LOCK:
+            account = next((a for a in self.accounts if a["id"] == aid), None)
+            pid = account.get("proxy_pool_id") if account else None
+            entry = next((p for p in self.proxy_pool if p["id"] == pid), None)
+            if not entry:
+                return False
+            entry["fail_count"] = 0
+            entry["cooldown_until"] = 0
+            entry["last_error"] = ""
+            entry["last_ok"] = True
+            entry["last_checked_at"] = int(time.time())
+            self._write_proxy_pool()
+            return True
+
+    def delete_proxy_pool(self, pid: str, force: bool = False) -> bool:
+        with _LOCK:
+            entry = next((p for p in self.proxy_pool if p["id"] == pid), None)
+            if not entry:
+                return False
+            assigned = [a for a in self.accounts if a.get("proxy_pool_id") == pid]
+            if assigned and not force:
+                raise ValueError("代理仍被账号使用，请先轮换或解除账号绑定")
+            for account in assigned:
+                account["proxy"] = {}
+                account["proxy_pool_id"] = ""
+                account["enabled"] = False
+                account["ok"] = None
+                account["proxy_status"] = {}
+                account["note"] = "代理池节点已删除；为避免直连，账号已禁用"
+            self.proxy_pool = [p for p in self.proxy_pool if p["id"] != pid]
+            if assigned:
+                _write(self.cfg.accounts_file, self.accounts)
+            self._write_proxy_pool()
+            return True
+
+    def _proxy_pool_bad(self, account: dict, now: int) -> int:
+        pid = account.get("proxy_pool_id")
+        if not pid:
+            return 0
+        entry = next((p for p in self.proxy_pool if p["id"] == pid), None)
+        if not entry:
+            return 1
+        return 0 if (entry.get("enabled", True)
+                     and int(entry.get("cooldown_until") or 0) <= now) else 1
 
     VIDEO_WINDOW_SEC = 86400
     VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
@@ -551,6 +870,18 @@ class Store:
         pr = acc.get("proxy")
         if isinstance(pr, dict):
             srv = str(pr.get("server") or pr.get("url") or "").strip().lower()
+            status = acc.get("proxy_status") or {}
+            if status.get("proxy_reachable") is True and status.get("exit_ip"):
+                try:
+                    checked_at = int(status.get("checked_at") or 0)
+                except (TypeError, ValueError):
+                    checked_at = 0
+                if checked_at and time.time() - checked_at <= 3600:
+                    return "ip:" + str(status["exit_ip"])
+            username = str(pr.get("username") or "")
+            if username:
+                digest = hashlib.sha256(username.encode("utf-8")).hexdigest()[:12]
+                return f"{srv or '__direct__'}|u:{digest}"
             return srv or "__direct__"
         if isinstance(pr, str) and pr.strip():
             return pr.strip().lower()
@@ -603,6 +934,7 @@ class Store:
             avoid_p = set(avoid_proxies or ())
             if is_video:
                 candidates.sort(key=lambda a: (
+                    1 if self._proxy_pool_bad(a, int(now)) else 0,
                     1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
                     a.get("last_used") or 0.0,
                     len(self._prune_video_ts(a, now)),
@@ -610,6 +942,7 @@ class Store:
                 ))
             else:
                 candidates.sort(key=lambda a: (
+                    1 if self._proxy_pool_bad(a, int(now)) else 0,
                     1 if (avoid_p and self._account_proxy_key(a) in avoid_p) else 0,
                     a.get("last_used") or 0.0,
                     a.get("use_count") or 0,

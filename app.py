@@ -49,7 +49,8 @@ from fastapi import Body, Depends, FastAPI, Header, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import (FileResponse, HTMLResponse, JSONResponse,
                                Response, StreamingResponse)
-from pydantic import model_validator, BaseModel, Field, SecretStr, field_validator
+from pydantic import (ValidationError, model_validator, BaseModel, Field,
+                      SecretStr, field_validator)
 
 from config import API_KEY_FROM_ENV, CFG
 from engine import (ESSENTIAL_COOKIES, MAX_REFERENCE_IMAGE_BYTES,
@@ -68,7 +69,8 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import normalize_server, request_proxy_context, split_proxy_url
+from proxy import (normalize_server, parse_proxy_pool_text,
+                   request_proxy_context, split_proxy_url)
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -569,6 +571,7 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                             return
                     if cur_id:
                         store.mark(cur_id, True, "")
+                        store.record_proxy_success(cur_id)
                         _sync_cookies(cur_id)
                     return
                 except MuseAuthError as exc:
@@ -580,6 +583,12 @@ def safe_chat_stream(cookies: dict, prompt: str, expires: dict | None,
                         break
                 except Exception as exc:
                     last_exc = exc
+                    if cur_id and isinstance(exc, MuseProxyError):
+                        store.record_proxy_failure(cur_id, str(exc))
+                        rotated = store.rotate_account_proxy(cur_id)
+                        if rotated.get("rotated"):
+                            log.info("【对话代理轮换】账号 %s 的故障节点已替换为 %s",
+                                     cur_id, rotated.get("to_proxy_id"))
                     try:
                         engine.reset_thread()
                     except Exception:
@@ -765,6 +774,17 @@ class AccountPatch(BaseModel):
 
 class ProxyTestRequest(BaseModel):
     proxy: AccountProxy
+
+
+class ProxyPoolImportRequest(BaseModel):
+    text: str
+    auto_assign: bool = True
+
+
+class ProxyPoolAssignRequest(BaseModel):
+    only_missing: bool = True
+    allow_share: bool = False
+    overwrite_manual: bool = False
 
 
 # ------------------------- 提示词构造 -------------------------
@@ -1580,6 +1600,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
 
     tried_ids: set[str] = set()
     tried_proxies: set[str] = set()
+    failed_proxy_key: str | None = None
     cur_acc = lease(account_id=account_id, preferred_id=None, rotate=True, kind=kind)
     if deadline is None:
         deadline = time.monotonic() + max(1, timeout)
@@ -1635,8 +1656,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                 if old_id:
                     if not busy:
                         tried_ids.add(old_id)
-                        tried_proxies.add(store._account_proxy_key(cur_acc))
+                        tried_proxies.add(failed_proxy_key or store._account_proxy_key(cur_acc))
                     ACCOUNT_POOL.release(old_id)
+                    failed_proxy_key = None
                 cur_acc = None
                 try:
                     alt = lease(rotate=True, force_rotate=True, kind=kind,
@@ -1654,6 +1676,9 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                              old_id, cur_acc["id"])
                 elif delivery_hit:
                     log.info("【送达换号】原账号 %s 未确认送达，已切换新账号 %s（优先避开同代理出口）继续生成",
+                             old_id, cur_acc["id"])
+                elif isinstance(last_exc, MuseProxyError):
+                    log.info("【代理换号】原账号 %s 代理不可用，已切换新账号 %s 继续生成",
                              old_id, cur_acc["id"])
             _generation_callback(on_account, cur_acc["id"], attempt + 1)
             try:
@@ -1678,6 +1703,7 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                                       account_id=cur_acc["id"], on_progress=on_progress,
                                       reference_image=reference_image, **engine_kwargs)
                 store.mark(cur_acc["id"], True, "")
+                store.record_proxy_success(cur_acc["id"])
                 if kind == "video":
                     res["video_completed_at"] = store.record_video_success(cur_acc["id"])
                 _sync_cookies(cur_acc["id"])
@@ -1687,7 +1713,17 @@ def _run_generation_locked(prompt: str, kind: str, timeout: int,
                     raise MuseCancelledError("另一路并行生成已先出片，本路已取消") from exc
                 if isinstance(exc, MuseServiceBusyError):
                     _note_overload()
+                failed_pool_id = (cur_acc.get("proxy_pool_id")
+                                  if isinstance(exc, MuseProxyError) else None)
+                if isinstance(exc, MuseProxyError):
+                    failed_proxy_key = store._account_proxy_key(cur_acc)
                 last_exc = _record_generation_failure(cur_acc, exc, kind=kind)
+                if failed_pool_id:
+                    rotated = store.rotate_account_proxy(
+                        cur_acc["id"], exclude_pids={failed_pool_id})
+                    if rotated.get("rotated"):
+                        log.info("【代理轮换】账号 %s 的故障节点已替换为 %s",
+                                 cur_acc["id"], rotated.get("to_proxy_id"))
             if on_error:
                 on_error(str(last_exc))
         # A retry that only ran out of time says less than the outage that caused it.
@@ -1717,6 +1753,7 @@ def _record_generation_failure(cur_acc: dict, exc: Exception, kind: str = "video
         engine.close_current_page()
         return exc
     if isinstance(exc, MuseProxyError):
+        store.record_proxy_failure(cur_acc["id"], str(exc))
         store.touch_keepalive(cur_acc["id"], None, f"代理异常: {str(exc)[:160]}")
         engine.close_current_page()
         return exc
@@ -2738,38 +2775,136 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     added: list[dict] = []
     seen: list[dict] = []          # 本次导入的所有 cookie，用来检查核心项是否齐全
 
-    if req.batch:
-        for label, cookies in parse_batch(req.batch):
-            acc = store.add_account(cookies, label)
+    with ACCOUNT_POOL.cond:
+        if req.batch:
+            for label, cookies in parse_batch(req.batch):
+                acc = store.add_account(cookies, label)
+                seen.append(cookies)
+                added.append({"id": acc["id"], "label": acc["label"],
+                              "cookie_count": len(cookies),
+                              "expires_at": acc.get("expires_at")})
+
+        cookies = dict(req.cookies)
+        if req.cookie_header:
+            cookies.update(parse_cookie_text(req.cookie_header))
+        if cookies:
+            acc = store.add_account(cookies, req.label, cookies_exp=req.expires)
             seen.append(cookies)
             added.append({"id": acc["id"], "label": acc["label"],
                           "cookie_count": len(cookies),
                           "expires_at": acc.get("expires_at")})
 
-    cookies = dict(req.cookies)
-    if req.cookie_header:
-        cookies.update(parse_cookie_text(req.cookie_header))
-    if cookies:
-        acc = store.add_account(cookies, req.label, cookies_exp=req.expires)
-        seen.append(cookies)
-        added.append({"id": acc["id"], "label": acc["label"],
-                      "cookie_count": len(cookies),
-                      "expires_at": acc.get("expires_at")})
+        if not added:
+            raise HTTPException(400, "未解析到任何 cookie，请检查格式")
 
-    if not added:
-        raise HTTPException(400, "未解析到任何 cookie，请检查格式")
+        if proxy:
+            for account in added:
+                store.update_account(account["id"], proxy=proxy)
 
-    if proxy:
-        for account in added:
-            store.update_account(account["id"], proxy=proxy)
+        proxy_assignment = None
+        if CFG.proxy_pool_auto_assign and store.proxy_pool:
+            proxy_assignment = store.assign_proxy_pool(
+                account_ids=[item["id"] for item in added],
+                only_missing=True,
+                allow_share=False,
+                exclude_ids=ACCOUNT_POOL.busy_accounts,
+            )
 
     # 只要有一个账号把核心 cookie 凑齐就算通过（批量时按整体判断）
     missing = [n for n in ESSENTIAL_COOKIES
                if not any(n in c for c in seen)]
-    return {"added": added, "count": len(added),
-            "essential_missing": missing,
-            "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
-                        if missing else "")}
+    response = {"added": added, "count": len(added),
+                "essential_missing": missing,
+                "warning": (f"缺少核心 cookie：{', '.join(missing)}，该账号可能无法生成"
+                            if missing else "")}
+    if proxy_assignment is not None:
+        response["proxy_pool_assignment"] = proxy_assignment
+    return response
+
+
+@app.get("/admin/proxy-pool")
+def get_proxy_pool(_=Depends(auth)):
+    return store.list_proxy_pool()
+
+
+@app.post("/admin/proxy-pool/import")
+def import_proxy_pool(req: ProxyPoolImportRequest, _=Depends(auth)):
+    try:
+        parsed = parse_proxy_pool_text(req.text)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if not parsed:
+        raise HTTPException(400, "未解析到任何代理，请每行填写一个代理链接")
+    items = []
+    for index, item in enumerate(parsed, 1):
+        try:
+            validated = AccountProxy(
+                server=item["server"],
+                username=item.get("username", ""),
+                password=item.get("password") or "",
+            )
+            configuration = validated.configuration()
+        except (ValidationError, ValueError, HTTPException):
+            raise HTTPException(400, f"代理池第 {index} 项格式无效") from None
+        items.append({**configuration, "label": item.get("label") or ""})
+    result = store.import_proxy_pool(items)
+    assignment = None
+    if req.auto_assign and CFG.proxy_pool_auto_assign:
+        with ACCOUNT_POOL.cond:
+            assignment = store.assign_proxy_pool(
+                only_missing=True,
+                allow_share=False,
+                exclude_ids=ACCOUNT_POOL.busy_accounts,
+            )
+    response = {**result, **store.list_proxy_pool()}
+    if assignment is not None:
+        response["assignment"] = assignment
+    return response
+
+
+@app.post("/admin/proxy-pool/assign")
+def assign_proxy_pool(req: ProxyPoolAssignRequest, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        result = store.assign_proxy_pool(
+            only_missing=req.only_missing,
+            overwrite_manual=req.overwrite_manual,
+            allow_share=req.allow_share,
+            exclude_ids=ACCOUNT_POOL.busy_accounts,
+        )
+    return {**result, **store.list_proxy_pool()}
+
+
+@app.delete("/admin/proxy-pool/{pid}")
+def delete_proxy_pool(pid: str, force: bool = False, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        proxy = next((p for p in store.list_proxy_pool()["proxies"]
+                      if p["id"] == pid), None)
+        if proxy and any(a["id"] in ACCOUNT_POOL.busy_accounts
+                         for a in proxy.get("assigned_accounts") or []):
+            raise HTTPException(409, "代理仍被正在执行任务的账号使用，请稍后再删除")
+        try:
+            deleted = store.delete_proxy_pool(pid, force=force)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from exc
+    if not deleted:
+        raise HTTPException(404, "代理池节点不存在")
+    return {"deleted": True, "id": pid, **store.list_proxy_pool()}
+
+
+@app.post("/admin/accounts/{aid}/proxy/rotate")
+def rotate_account_proxy(aid: str, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        if aid in ACCOUNT_POOL.busy_accounts:
+            raise HTTPException(409, "账号正在执行任务或检测，请稍后再轮换代理")
+        result = store.rotate_account_proxy(aid)
+    if not result.get("rotated"):
+        reason = result.get("reason")
+        if reason == "account_not_found":
+            raise HTTPException(404, "账号不存在")
+        if reason == "account_not_in_pool":
+            raise HTTPException(409, "该账号未绑定代理池节点")
+        raise HTTPException(409, "没有其他可用代理节点")
+    return result
 
 
 # One short-lived receipt per account; credentials are represented only by a hash.
@@ -2797,6 +2932,7 @@ def patch_account(aid: str, req: AccountPatch, _=Depends(auth)):
             if proxy != (existing.get("proxy") or {}):
                 changes.update(proxy=proxy, synced_at=0, last_keepalive=0,
                                checked_at=0, proxy_status={}, ok=None,
+                               proxy_pool_id="",
                                note="代理已修改，请重新测试")
                 if store.is_region_video_reason(str(existing.get("video_cooldown_reason") or "")):
                     changes.update(video_cooldown_until=0, video_cooldown_reason="",
@@ -2860,6 +2996,10 @@ def test_account_proxy(aid: str, req: ProxyTestRequest | None = None, _=Depends(
                 tested_saved = proxy == _account_proxy(current)
                 if tested_saved:
                     store.update_account(aid, proxy_status=dict(recorded))
+                    if result.get("proxy_reachable") is True:
+                        store.record_proxy_success(aid)
+                    elif result.get("proxy_reachable") is False:
+                        store.record_proxy_failure(aid, result.get("message") or "")
         result["tested_saved_proxy"] = tested_saved
         return result
 
@@ -3304,6 +3444,7 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
             vm_state = res.get("vm_state") or "RUNNING"
             ot_note = "免密续签30天 · " if res.get("one_tap_renewed") else ""
             store.touch_keepalive(aid, True, f"会话有效 · {ot_note}自动保活 (VM: {vm_state})")
+            store.record_proxy_success(aid)
             quota = acc.get("quota")
             if check_quota and GEN_LOCK.acquire(blocking=False):
                 try:
@@ -3342,6 +3483,10 @@ def _probe_account_sync(aid: str, check_quota: bool = False) -> dict:
         _persist_session_cookies(aid, exc.cookies, exc.cookies_exp)
         store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc), "cookies_rotated": exc.rotated}
+    except MuseProxyError as exc:
+        store.record_proxy_failure(aid, str(exc))
+        store.touch_keepalive(aid, None, f"保活代理异常: {str(exc)[:200]}")
+        return {"ok": False, "id": aid, "error": str(exc), "proxy_error": True}
     except Exception as exc:
         store.touch_keepalive(aid, None, f"保活未确认（保留账号状态）: {str(exc)[:200]}")
         return {"ok": False, "id": aid, "error": str(exc)}

@@ -831,6 +831,42 @@
       </div>
     </div>
 
+    <div class="card" id="proxyPoolCard">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 7h16M4 12h16M4 17h16"/><circle cx="8" cy="7" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="10" cy="17" r="1.5"/></svg>
+            代理池 <span class="tag" id="proxyPoolCount">0</span>
+          </h3>
+          <span class="badge info" id="proxyPoolBadge" style="font-size:11px">等待导入</span>
+        </div>
+        <div class="card-bar-right">
+          <button class="ghost mini" onclick="autoAssignProxyPool(false)">自动分配未配置账号</button>
+          <button class="ghost mini" onclick="autoAssignProxyPool(true)">重新均衡</button>
+        </div>
+      </div>
+      <div class="hint">
+        每行一个代理，格式 <code>标签 | http://user:pass@host:port</code>，也支持
+        <code>socks5://</code> 与 <code>socks5h://</code>。默认一个节点只分配给一个账号；
+        节点失败会进入冷却，并在下次生成时自动轮换到未占用的健康节点。
+      </div>
+      <textarea id="proxyPoolText" rows="4" placeholder="US-1 | http://user:pass@proxy.example.com:8080&#10;JP-1 | socks5h://user:pass@proxy.example.com:1080"></textarea>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px">
+        <label style="display:flex;gap:6px;align-items:center;margin:0;font-weight:400">
+          <input type="checkbox" id="proxyPoolAutoAssign" checked style="width:auto">
+          导入后自动分配给未配置账号
+        </label>
+        <button class="primary" id="proxyPoolImportBtn" onclick="importProxyPool()">导入代理池</button>
+        <span class="hint" id="proxyPoolMessage" style="margin:0"></span>
+      </div>
+      <div class="tblwrap" style="margin-top:12px"><table>
+        <thead><tr>
+          <th>节点</th><th>代理地址</th><th>账号</th><th>健康状态</th><th>操作</th>
+        </tr></thead>
+        <tbody id="proxyPoolBody"><tr><td colspan="5" class="empty">暂无代理池节点</td></tr></tbody>
+      </table></div>
+    </div>
+
     <div class="card">
       <div class="card-bar">
         <div class="card-bar-left">
@@ -2608,6 +2644,7 @@ function expiryBadge(a){
 
 /* ================= 账号池 ================= */
 let accounts = [];
+let proxyPool = [];
 
 function proxyStatus(account){
   if (!account.proxy) return '';
@@ -2619,10 +2656,120 @@ function proxyStatus(account){
   return '<div class="proxy-summary" title="' + esc(title) + '">' + esc(t(label)) + '</div>';
 }
 
+function renderProxyPool(){
+  const proxies = proxyPool || [];
+  $('proxyPoolCount').textContent = proxies.length;
+  const healthy = proxies.filter(p => p.healthy).length;
+  const assigned = proxies.filter(p => (p.assigned_accounts || []).length).length;
+  $('proxyPoolBadge').className = 'badge ' + (healthy ? 'ok' : proxies.length ? 'warn' : 'mute');
+  $('proxyPoolBadge').textContent = proxies.length
+    ? `可用 ${healthy} / ${proxies.length} · 已分配 ${assigned}`
+    : '等待导入';
+  if (!proxies.length){
+    $('proxyPoolBody').innerHTML = '<tr><td colspan="5" class="empty">暂无代理池节点</td></tr>';
+    return;
+  }
+  $('proxyPoolBody').innerHTML = proxies.map(p => {
+    const names = (p.assigned_accounts || []).map(a => esc(a.label)).join('、') || '未分配';
+    const health = p.cooldown_left > 0
+      ? `<span class="badge warn" title="${esc(p.last_error || '')}">冷却 ${fmtCooldownLeft(p.cooldown_left)}</span>`
+      : p.healthy ? '<span class="badge ok">可用</span>' : '<span class="badge mute">停用</span>';
+    const fail = p.fail_count ? `<div class="mono" style="font-size:10px;color:var(--muted)">失败 ${p.fail_count} 次</div>` : '';
+    return `<tr>
+      <td><b>${esc(p.label)}</b><div class="mono">${esc(p.id)}</div></td>
+      <td class="mono">${esc(p.server)}${p.username ? '<div style="color:var(--muted)">用户：' + esc(p.username) + '</div>' : ''}</td>
+      <td>${names}</td>
+      <td>${health}${fail}</td>
+      <td><button class="ghost mini" onclick="deletePoolProxy('${p.id}')">删除</button></td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadProxyPool(){
+  try{
+    const d = await api('/admin/proxy-pool');
+    proxyPool = d.proxies || [];
+    renderProxyPool();
+  }catch(e){
+    if (authOK !== false) $('proxyPoolMessage').textContent = '代理池加载失败：' + e.message;
+  }
+}
+
+async function importProxyPool(){
+  const text = $('proxyPoolText').value.trim();
+  if (!text){ toast('请先粘贴代理链接', 'warn'); return; }
+  const btn = $('proxyPoolImportBtn');
+  btn.disabled = true;
+  $('proxyPoolMessage').textContent = '正在导入…';
+  try{
+    const r = await api('/admin/proxy-pool/import', {
+      method: 'POST',
+      body: JSON.stringify({text, auto_assign: $('proxyPoolAutoAssign').checked}),
+    });
+    $('proxyPoolText').value = '';
+    $('proxyPoolMessage').textContent =
+      `新增 ${r.added || 0} 个，更新 ${r.updated || 0} 个` +
+      (r.assignment?.assigned ? `，自动分配 ${r.assignment.assigned} 个账号` : '');
+    toast('代理池导入完成', 'ok');
+    loadPool();
+    loadProxyPool();
+  }catch(e){
+    $('proxyPoolMessage').textContent = '';
+    toast('代理池导入失败：' + e.message, 'bad');
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function autoAssignProxyPool(rebalance){
+  try{
+    const r = await api('/admin/proxy-pool/assign', {
+      method: 'POST',
+      body: JSON.stringify({
+        only_missing: !rebalance,
+        allow_share: false,
+        overwrite_manual: false,
+      }),
+    });
+    const msg = r.assigned
+      ? `已分配 ${r.assigned} 个账号` + (r.unassigned ? `，${r.unassigned} 个暂无可用节点` : '')
+      : (r.unassigned ? '没有可用的未分配节点' : '没有需要处理的账号');
+    toast(msg, r.assigned ? 'ok' : 'warn');
+    loadPool();
+    loadProxyPool();
+  }catch(e){
+    toast('自动分配失败：' + e.message, 'bad');
+  }
+}
+
+async function deletePoolProxy(pid){
+  if (!confirm('删除这个代理池节点？如果它仍绑定账号，服务会拒绝删除。')) return;
+  try{
+    await api('/admin/proxy-pool/' + encodeURIComponent(pid), {method: 'DELETE'});
+    toast('代理节点已删除', 'ok');
+    loadPool();
+    loadProxyPool();
+  }catch(e){
+    toast('删除失败：' + e.message, 'bad');
+  }
+}
+
+async function rotateAccountProxy(aid){
+  try{
+    const r = await api('/admin/accounts/' + encodeURIComponent(aid) + '/proxy/rotate', {method: 'POST'});
+    toast(`已轮换到 ${r.to_proxy_id}`, 'ok');
+    loadPool();
+    loadProxyPool();
+  }catch(e){
+    toast('轮换代理失败：' + e.message, 'bad');
+  }
+}
+
 async function loadPool(){
   try{
     const d = await api('/admin/accounts');
     accounts = d.accounts || [];
+    loadProxyPool();
     const st = d.stats || {};
     $('sTotal').textContent = st.total ?? accounts.length;
     $('sOk').textContent    = st.healthy ?? 0;
@@ -2667,7 +2814,7 @@ async function loadPool(){
                   : '';
       const miss = a.essential_ok ? '' : ' <span class="badge bad" title="缺少核心 cookie，无法生成">缺核心</span>';
       return `<tr>
-        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${proxyStatus(a)}</td>
+        <td><b>${esc(a.label)}</b><div class="mono ellip proxy-summary" title="${esc(a.proxy?.server || '默认网络')}">${esc(a.proxy?.server || '默认网络')}</div>${a.proxy_pool_id ? '<span class="badge info" style="font-size:10px">代理池</span>' : ''}${proxyStatus(a)}</td>
         <td class="mono">${esc(a.id)}</td>
         <td>${badge}${cool}${miss}</td>
         <td>${expiryBadge(a)}</td>
@@ -2684,6 +2831,7 @@ async function loadPool(){
             <button class="ghost mini more-trigger" type="button" aria-label="更多操作" aria-expanded="false" onclick="toggleRowMenu(event, this)">···</button>
             <div class="more-menu" role="menu">
               <button type="button" role="menuitem" onclick="closeRowMenus();openProxy('${a.id}')">代理</button>
+              ${a.proxy_pool_id ? `<button type="button" role="menuitem" onclick="closeRowMenus();rotateAccountProxy('${a.id}')">轮换代理</button>` : ''}
               <button type="button" role="menuitem" onclick="closeRowMenus();renameAcc('${a.id}','${esc(a.label)}')">改名</button>
               <button type="button" role="menuitem" onclick="closeRowMenus();updateCookies('${a.id}')">更新Cookie</button>${a.video_cooldown_left > 0 ? `
               <button type="button" role="menuitem" onclick="closeRowMenus();clearCooldown('${a.id}')">解除视频冷却</button>` : ''}

@@ -136,6 +136,12 @@ class Config:
     keepalive_disabled_accounts: bool = field(
         default_factory=lambda: _env("MUSE2API_KEEPALIVE_DISABLED_ACCOUNTS", "0").strip() != "0")
 
+    # 代理池：导入新账号时自动从未配置账号开始分配；代理失败后进入短暂冷却。
+    proxy_pool_auto_assign: bool = field(
+        default_factory=lambda: _env("MUSE2API_PROXY_POOL_AUTO_ASSIGN", "1").strip() != "0")
+    proxy_pool_cooldown: int = field(
+        default_factory=lambda: max(30, int(_env("MUSE2API_PROXY_POOL_COOLDOWN", "600"))))
+
     # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
     download_temp_ttl: int = field(
         default_factory=lambda: max(600, int(_env("MUSE2API_DOWNLOAD_TEMP_TTL", "7200"))))
@@ -162,6 +168,10 @@ class Config:
     @property
     def accounts_file(self) -> str:
         return os.path.join(self.data_dir, "accounts.json")
+
+    @property
+    def proxy_pool_file(self) -> str:
+        return os.path.join(self.data_dir, "proxy-pool.json")
 
     @property
     def tasks_file(self) -> str:
