@@ -4,11 +4,19 @@ from __future__ import annotations
 import base64
 from contextlib import contextmanager
 import ipaddress
+import json
+import re
 import select
 import socket
 import socketserver
 import threading
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urljoin, urlsplit, urlunsplit
+
+import requests
+
+
+class ProxySubscriptionError(ValueError):
+    """A subscription could not be fetched or parsed safely."""
 
 
 def normalize_server(value: str) -> str:
@@ -71,6 +79,346 @@ def parse_proxy_pool_text(text: str) -> list[dict]:
             "password": parsed.get("password", ""),
         })
     return items
+
+
+_SUBSCRIPTION_PROXY_SCHEMES = frozenset(("http", "socks5", "socks5h"))
+_UNSUPPORTED_SUBSCRIPTION_SCHEMES = frozenset((
+    "https", "vmess", "vless", "trojan", "ss", "ssr", "hysteria",
+    "hysteria2", "tuic", "wireguard", "naive+https", "anytls",
+))
+_BASE64_RE = re.compile(r"^[A-Za-z0-9+/=_-]+$")
+_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
+_CLASH_PROXIES_RE = re.compile(r"(?m)^\s*proxies\s*:")
+
+
+def _subscription_proxy(scheme: str, host: str, port, username="", password="",
+                        label: str = "") -> dict | None:
+    scheme = str(scheme or "").strip().lower()
+    if scheme == "socks":
+        scheme = "socks5h"
+    if scheme not in _SUBSCRIPTION_PROXY_SCHEMES:
+        return None
+    host = str(host or "").strip()
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        port = int(port)
+    except (TypeError, ValueError):
+        return None
+    if not host or not 1 <= port <= 65535:
+        return None
+    host_part = f"[{host}]" if ":" in host else host
+    try:
+        server = normalize_server(f"{scheme}://{host_part}:{port}")
+        username = str(username or "")
+        password = str(password or "")
+        username.encode("latin-1")
+        password.encode("latin-1")
+    except (ValueError, UnicodeError):
+        return None
+    return {"label": str(label or "").strip(), "server": server,
+            "username": username, "password": password}
+
+
+def _parse_subscription_uri(line: str, label_override: str = "") -> tuple[dict | None, str]:
+    """Return (item, status), where status is ok/unsupported/invalid."""
+    try:
+        parsed = urlsplit(line)
+        scheme = parsed.scheme.lower()
+        if scheme == "socks":
+            scheme = "socks5h"
+        if scheme in _UNSUPPORTED_SUBSCRIPTION_SCHEMES:
+            return None, "unsupported"
+        if scheme not in _SUBSCRIPTION_PROXY_SCHEMES:
+            return None, "invalid"
+        label = label_override or unquote(parsed.fragment or "")
+        clean = parsed._replace(fragment="").geturl()
+        split = split_proxy_url({"server": clean})
+        item = _subscription_proxy(
+            scheme,
+            urlsplit(split["server"]).hostname,
+            urlsplit(split["server"]).port,
+            split.get("username", ""),
+            split.get("password", ""),
+            label,
+        )
+        if not item:
+            return None, "invalid"
+        return item, "ok"
+    except (ValueError, UnicodeError):
+        return None, "invalid"
+
+
+def _structured_node(node) -> tuple[dict | None, str]:
+    if not isinstance(node, dict):
+        return None, "invalid"
+    node_type = str(node.get("type") or "").strip().lower()
+    if node_type not in ("http", "socks", "socks5"):
+        return None, "unsupported"
+    tls = node.get("tls")
+    if tls is True or (isinstance(tls, dict) and tls.get("enabled") is True):
+        return None, "unsupported"
+    item = _subscription_proxy(
+        node_type,
+        node.get("server") or node.get("host"),
+        node.get("port") if node.get("port") is not None else node.get("server_port"),
+        node.get("username") or node.get("user") or "",
+        node.get("password") or node.get("pass") or "",
+        node.get("name") or node.get("tag") or "",
+    )
+    return (item, "ok") if item else (None, "invalid")
+
+
+def _collect_structured_nodes(data) -> tuple[list[dict], int, int, str]:
+    nodes = None
+    fmt = ""
+    if isinstance(data, dict):
+        if isinstance(data.get("proxies"), list):
+            nodes = data["proxies"]
+            fmt = "clash-yaml"
+        elif isinstance(data.get("outbounds"), list):
+            nodes = data["outbounds"]
+            fmt = "sing-box-json"
+        elif isinstance(data.get("proxy"), list):
+            nodes = data["proxy"]
+            fmt = "json"
+    elif isinstance(data, list):
+        nodes = data
+        fmt = "json"
+    if nodes is None:
+        return [], 0, 0, ""
+    items = []
+    unsupported = invalid = 0
+    seen = set()
+    for node in nodes:
+        item, status = _structured_node(node)
+        if status == "unsupported":
+            unsupported += 1
+        elif status == "invalid":
+            invalid += 1
+        elif item:
+            key = (item["server"], item["username"])
+            if key in seen:
+                continue
+            seen.add(key)
+            items.append(item)
+    return items, unsupported, invalid, fmt
+
+
+def _decode_subscription_base64(text: str) -> str:
+    compact = "".join((text or "").split())
+    if len(compact) < 16 or not _BASE64_RE.fullmatch(compact):
+        return ""
+    try:
+        raw = compact.replace("-", "+").replace("_", "/")
+        raw += "=" * (-len(raw) % 4)
+        decoded = base64.b64decode(raw, validate=True).decode("utf-8-sig")
+    except (ValueError, UnicodeError, base64.binascii.Error):
+        return ""
+    if "://" in decoded or _CLASH_PROXIES_RE.search(decoded) or decoded.lstrip().startswith(("{", "[")):
+        return decoded
+    return ""
+
+
+def parse_proxy_subscription(text: str, content_type: str = "") -> dict:
+    """Parse common subscription payloads into the supported proxy-pool routes.
+
+    HTTP/SOCKS5 nodes are accepted. VMess/VLESS/Trojan/Shadowsocks nodes are
+    counted as unsupported because the browser transport in this project only
+    supports HTTP and SOCKS5 proxy endpoints.
+    """
+    raw = (text or "").lstrip("\ufeff").strip()
+    if not raw:
+        return {"items": [], "format": "empty", "unsupported": 0,
+                "invalid": 0, "duplicates": 0}
+
+    decoded = _decode_subscription_base64(raw)
+    base64_wrapped = bool(decoded)
+    if decoded:
+        raw = decoded.strip()
+
+    structured = None
+    stripped = raw.lstrip()
+    if stripped.startswith(("{", "[")):
+        try:
+            structured = json.loads(stripped)
+        except (TypeError, ValueError):
+            structured = None
+    if structured is None and (_CLASH_PROXIES_RE.search(raw)
+                              or re.search(r"(?m)^\s*outbounds\s*:", raw)):
+        try:
+            import yaml
+        except ModuleNotFoundError as exc:
+            raise ProxySubscriptionError("解析 Clash 订阅需要安装 PyYAML") from exc
+        try:
+            structured = yaml.safe_load(raw)
+        except Exception as exc:  # noqa: BLE001
+            raise ProxySubscriptionError("订阅 YAML 格式无效") from exc
+
+    if structured is not None:
+        items, unsupported, invalid, fmt = _collect_structured_nodes(structured)
+        if fmt:
+            if base64_wrapped:
+                fmt = "base64+" + fmt
+            return {"items": items, "format": fmt, "unsupported": unsupported,
+                    "invalid": invalid, "duplicates": 0}
+
+    items = []
+    unsupported = invalid = duplicates = 0
+    seen = set()
+    for raw_line in raw.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        label = ""
+        if "|" in line:
+            left, right = line.split("|", 1)
+            if left.strip() and right.strip():
+                label, line = left.strip(), right.strip()
+        if not _SCHEME_RE.match(line):
+            invalid += 1
+            continue
+        item, status = _parse_subscription_uri(line, label)
+        if status == "unsupported":
+            unsupported += 1
+            continue
+        if not item:
+            invalid += 1
+            continue
+        key = (item["server"], item["username"])
+        if key in seen:
+            duplicates += 1
+            continue
+        seen.add(key)
+        items.append(item)
+    fmt = "base64+plain" if base64_wrapped else "plain"
+    return {"items": items, "format": fmt, "unsupported": unsupported,
+            "invalid": invalid, "duplicates": duplicates}
+
+
+def _is_public_address(address) -> bool:
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped:
+        address = address.ipv4_mapped
+    return bool(address.is_global and not (
+        address.is_private or address.is_loopback or address.is_link_local
+        or address.is_multicast or address.is_reserved or address.is_unspecified
+    ))
+
+
+def validate_subscription_url(value: str, allow_private: bool = False) -> str:
+    """Validate a subscription URL and optionally reject private/reserved targets."""
+    raw = str(value or "").strip()
+    try:
+        parsed = urlsplit(raw)
+        scheme = parsed.scheme.lower()
+        host = parsed.hostname
+        parsed_port = parsed.port
+        port = parsed_port if parsed_port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        raise ProxySubscriptionError("订阅链接格式无效") from None
+    if (scheme not in ("http", "https") or not host or not 1 <= port <= 65535
+            or any(c.isspace() or ord(c) < 32 for c in raw)):
+        raise ProxySubscriptionError("订阅链接仅支持 http:// 或 https://")
+    if not allow_private:
+        try:
+            addresses = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except OSError:
+            raise ProxySubscriptionError("无法解析订阅链接域名") from None
+        resolved = []
+        for info in addresses:
+            try:
+                address = ipaddress.ip_address(info[4][0])
+            except ValueError:
+                continue
+            resolved.append(address)
+        if not resolved or any(not _is_public_address(a) for a in resolved):
+            raise ProxySubscriptionError(
+                "订阅链接指向内网或保留地址；如确认可信，请设置 "
+                "MUSE2API_PROXY_SUBSCRIPTION_ALLOW_PRIVATE=1"
+            )
+    clean = parsed._replace(fragment="")
+    return urlunsplit(clean)
+
+
+def fetch_proxy_subscription(url: str, *, timeout: int = 15, max_bytes: int = 2_000_000,
+                             user_agent: str = "clash.meta",
+                             allow_private: bool = False, etag: str = "",
+                             last_modified: str = "") -> dict:
+    """Fetch a subscription with redirect-hop SSRF checks and a hard size cap."""
+    current = validate_subscription_url(url, allow_private=allow_private)
+    headers = {"User-Agent": user_agent or "clash.meta", "Accept": "*/*"}
+    if etag:
+        headers["If-None-Match"] = etag
+    if last_modified:
+        headers["If-Modified-Since"] = last_modified
+    for redirect_count in range(6):
+        response = None
+        try:
+            response = requests.get(
+                current,
+                headers=headers,
+                timeout=(5, max(1, int(timeout))),
+                stream=True,
+                allow_redirects=False,
+            )
+            status = int(response.status_code)
+            if status in (301, 302, 303, 307, 308):
+                location = response.headers.get("Location")
+                if not location:
+                    raise ProxySubscriptionError("订阅服务器返回了无效重定向")
+                current = validate_subscription_url(
+                    urljoin(current, location), allow_private=allow_private)
+                headers.pop("If-None-Match", None)
+                headers.pop("If-Modified-Since", None)
+                continue
+            if status == 304:
+                return {"not_modified": True, "content": "", "content_type": "",
+                        "etag": response.headers.get("ETag", etag),
+                        "last_modified": response.headers.get("Last-Modified", last_modified),
+                        "userinfo": response.headers.get("Subscription-Userinfo", ""),
+                        "final_url": current}
+            if not 200 <= status < 300:
+                raise ProxySubscriptionError(f"订阅服务器返回 HTTP {status}")
+            length = response.headers.get("Content-Length")
+            if length:
+                try:
+                    if int(length) > max_bytes:
+                        raise ProxySubscriptionError("订阅内容超过大小限制")
+                except ValueError:
+                    pass
+            chunks = []
+            total = 0
+            for chunk in response.iter_content(65536):
+                if not chunk:
+                    continue
+                total += len(chunk)
+                if total > max_bytes:
+                    raise ProxySubscriptionError("订阅内容超过大小限制")
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            try:
+                content = raw.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                encoding = response.encoding or "utf-8"
+                try:
+                    content = raw.decode(encoding)
+                except (LookupError, UnicodeDecodeError):
+                    content = raw.decode("utf-8", errors="replace")
+            return {
+                "not_modified": False,
+                "content": content,
+                "content_type": response.headers.get("Content-Type", ""),
+                "etag": response.headers.get("ETag", ""),
+                "last_modified": response.headers.get("Last-Modified", ""),
+                "userinfo": response.headers.get("Subscription-Userinfo", ""),
+                "final_url": current,
+            }
+        except requests.RequestException as exc:
+            raise ProxySubscriptionError("订阅下载失败：网络请求错误") from exc
+        finally:
+            if response is not None:
+                response.close()
+    raise ProxySubscriptionError("订阅重定向次数过多")
 
 
 def public_proxy(proxy: dict | None) -> dict | None:

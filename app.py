@@ -18,6 +18,9 @@ OpenAI 兼容:
   GET    /admin/tasks               （任务记录）
   DELETE /admin/tasks/{id}  |  POST /admin/tasks/clear
   GET    /admin/media  |  POST /admin/media/delete  |  DELETE /admin/media/{name}
+  GET/POST /admin/proxy-subscriptions
+  PATCH/DELETE /admin/proxy-subscriptions/{subscription_id}
+  POST   /admin/proxy-subscriptions/{subscription_id}/refresh
   GET    /admin/extension           （浏览器扩展 zip，用来取 cookie）
   GET    /admin/cookie-helper       （命令行取 cookie 脚本，进阶）
 """
@@ -69,8 +72,10 @@ from store import (
     needs_one_tap_renewal,
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
-from proxy import (normalize_server, parse_proxy_pool_text,
-                   request_proxy_context, split_proxy_url)
+from proxy import (ProxySubscriptionError, fetch_proxy_subscription,
+                   normalize_server, parse_proxy_pool_text,
+                   parse_proxy_subscription, request_proxy_context,
+                   split_proxy_url, validate_subscription_url)
 from thumbnails import (VIDEO_FORMATS, ThumbnailUnavailable, clear_thumbnail,
                         source_version, video_thumbnail)
 
@@ -213,6 +218,13 @@ class AccountPoolManager:
         deadline = None if timeout is None else time.monotonic() + timeout
         extra = set(extra_exclude or ())
         with self.cond:
+            rotate_orphans = getattr(
+                self.store, "rotate_orphaned_proxy_accounts", None)
+            if rotate_orphans:
+                rotate_orphans(exclude_ids=self.busy_accounts)
+            reconcile = getattr(self.store, "reconcile_proxy_pool_accounts", None)
+            if reconcile:
+                reconcile(exclude_ids=self.busy_accounts)
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
@@ -314,6 +326,12 @@ def _account_proxy(account: dict):
 def _account_operation(aid: str):
     """Maintenance and settings share the same account lease as generation."""
     with ACCOUNT_POOL.cond:
+        rotate_orphans = getattr(store, "rotate_orphaned_proxy_accounts", None)
+        if rotate_orphans:
+            rotate_orphans(exclude_ids=ACCOUNT_POOL.busy_accounts)
+        reconcile = getattr(store, "reconcile_proxy_pool_accounts", None)
+        if reconcile:
+            reconcile(exclude_ids=ACCOUNT_POOL.busy_accounts)
         account = store.get_account(aid)
         if not account:
             raise HTTPException(404, "账号不存在")
@@ -785,6 +803,24 @@ class ProxyPoolAssignRequest(BaseModel):
     only_missing: bool = True
     allow_share: bool = False
     overwrite_manual: bool = False
+
+
+class ProxySubscriptionRequest(BaseModel):
+    url: str
+    label: str = ""
+    interval_minutes: int | None = None
+    enabled: bool = True
+    auto_assign: bool = True
+    refresh_now: bool = True
+
+
+class ProxySubscriptionPatch(BaseModel):
+    url: str | None = None
+    label: str | None = None
+    interval_minutes: int | None = None
+    enabled: bool | None = None
+    auto_assign: bool | None = None
+    refresh_now: bool = False
 
 
 # ------------------------- 提示词构造 -------------------------
@@ -2822,6 +2858,137 @@ def add_account(req: AccountRequest, _=Depends(auth)):
     return response
 
 
+_PROXY_SUBSCRIPTION_REFRESH_LOCK = threading.Lock()
+
+
+def _proxy_subscription_public(sid: str) -> dict | None:
+    return next((item for item in store.list_proxy_subscriptions()["subscriptions"]
+                 if item["id"] == sid), None)
+
+
+def _validated_subscription_items(parsed: list[dict]) -> list[dict]:
+    items = []
+    for index, item in enumerate(parsed, 1):
+        try:
+            validated = AccountProxy(
+                server=item["server"],
+                username=item.get("username", ""),
+                password=item.get("password") or "",
+            )
+            configuration = validated.configuration()
+        except (ValidationError, ValueError, HTTPException):
+            raise ProxySubscriptionError(f"订阅第 {index} 个节点格式无效") from None
+        items.append({**configuration, "label": item.get("label") or ""})
+    return items
+
+
+def _apply_proxy_subscription_refresh(sid: str, items: list[dict],
+                                      auto_assign: bool) -> dict:
+    with ACCOUNT_POOL.cond:
+        applied = store.apply_proxy_subscription(
+            sid, items, protected_account_ids=ACCOUNT_POOL.busy_accounts)
+        rotations = []
+        for aid in applied.get("orphaned_accounts") or []:
+            if aid in ACCOUNT_POOL.busy_accounts:
+                rotations.append({"account_id": aid, "rotated": False,
+                                  "reason": "account_busy"})
+                continue
+            result = store.rotate_account_proxy(aid)
+            rotations.append({
+                "account_id": aid,
+                **{key: value for key, value in result.items() if key != "account"},
+            })
+        assignment = None
+        if auto_assign and CFG.proxy_pool_auto_assign:
+            assignment = store.assign_proxy_pool(
+                only_missing=True,
+                allow_share=False,
+                exclude_ids=ACCOUNT_POOL.busy_accounts,
+            )
+    return {"applied": applied, "assignment": assignment, "rotations": rotations}
+
+
+def _subscription_refresh_error(exc: Exception) -> str:
+    if isinstance(exc, (ProxySubscriptionError, ValueError)):
+        return str(exc)[:300]
+    return f"订阅刷新失败（{type(exc).__name__}）"
+
+
+def _refresh_proxy_subscription_sync(sid: str, *, force: bool = False) -> dict:
+    subscription = store.get_proxy_subscription(sid)
+    if not subscription:
+        raise ProxySubscriptionError("代理订阅不存在")
+    if not subscription.get("enabled", True) and not force:
+        return {"ok": False, "skipped": True, "subscription_id": sid}
+    if not _PROXY_SUBSCRIPTION_REFRESH_LOCK.acquire(blocking=False):
+        return {"ok": False, "busy": True, "subscription_id": sid}
+    try:
+        try:
+            fetched = fetch_proxy_subscription(
+                subscription.get("url") or "",
+                timeout=CFG.proxy_subscription_timeout,
+                max_bytes=CFG.proxy_subscription_max_bytes,
+                user_agent=CFG.proxy_subscription_user_agent,
+                allow_private=CFG.proxy_subscription_allow_private,
+                etag="" if force else (subscription.get("etag") or ""),
+                last_modified="" if force else (subscription.get("last_modified") or ""),
+            )
+            if fetched.get("not_modified"):
+                store.mark_proxy_subscription_refresh(
+                    sid, ok=True, not_modified=True,
+                    etag=fetched.get("etag"),
+                    last_modified=fetched.get("last_modified"),
+                    userinfo=fetched.get("userinfo"),
+                )
+                return {"ok": True, "not_modified": True,
+                        "subscription": _proxy_subscription_public(sid)}
+
+            parsed = parse_proxy_subscription(
+                fetched.get("content") or "", fetched.get("content_type") or "")
+            items = _validated_subscription_items(parsed.get("items") or [])
+            if not items:
+                unsupported = int(parsed.get("unsupported") or 0)
+                if unsupported:
+                    raise ProxySubscriptionError(
+                        f"订阅可访问，但没有本项目支持的 HTTP/SOCKS5 节点"
+                        f"（检测到 {unsupported} 个不支持的节点）"
+                    )
+                raise ProxySubscriptionError("订阅内容未解析到可用的 HTTP/SOCKS5 节点")
+
+            applied = _apply_proxy_subscription_refresh(
+                sid, items, bool(subscription.get("auto_assign", True)))
+            store.mark_proxy_subscription_refresh(
+                sid, ok=True,
+                node_count=len(items),
+                added=int(applied["applied"].get("added") or 0),
+                updated=int(applied["applied"].get("updated") or 0),
+                removed=int(applied["applied"].get("removed") or 0),
+                unsupported=int(parsed.get("unsupported") or 0),
+                invalid=int(parsed.get("invalid") or 0),
+                fmt=parsed.get("format") or "",
+                etag=fetched.get("etag", ""),
+                last_modified=fetched.get("last_modified", ""),
+                userinfo=fetched.get("userinfo", ""),
+            )
+            return {
+                "ok": True,
+                "not_modified": False,
+                "subscription": _proxy_subscription_public(sid),
+                **applied,
+            }
+        except Exception as exc:  # noqa: BLE001
+            message = _subscription_refresh_error(exc)
+            store.mark_proxy_subscription_refresh(sid, ok=False, error=message)
+            if isinstance(exc, ProxySubscriptionError):
+                raise
+            if isinstance(exc, ValueError):
+                raise ProxySubscriptionError(message) from None
+            log.warning("【代理订阅】刷新失败 sid=%s: %s", sid, type(exc).__name__)
+            raise ProxySubscriptionError(message) from None
+    finally:
+        _PROXY_SUBSCRIPTION_REFRESH_LOCK.release()
+
+
 @app.get("/admin/proxy-pool")
 def get_proxy_pool(_=Depends(auth)):
     return store.list_proxy_pool()
@@ -2847,10 +3014,11 @@ def import_proxy_pool(req: ProxyPoolImportRequest, _=Depends(auth)):
         except (ValidationError, ValueError, HTTPException):
             raise HTTPException(400, f"代理池第 {index} 项格式无效") from None
         items.append({**configuration, "label": item.get("label") or ""})
-    result = store.import_proxy_pool(items)
-    assignment = None
-    if req.auto_assign and CFG.proxy_pool_auto_assign:
-        with ACCOUNT_POOL.cond:
+    with ACCOUNT_POOL.cond:
+        result = store.import_proxy_pool(
+            items, protected_account_ids=ACCOUNT_POOL.busy_accounts)
+        assignment = None
+        if req.auto_assign and CFG.proxy_pool_auto_assign:
             assignment = store.assign_proxy_pool(
                 only_missing=True,
                 allow_share=False,
@@ -2860,6 +3028,110 @@ def import_proxy_pool(req: ProxyPoolImportRequest, _=Depends(auth)):
     if assignment is not None:
         response["assignment"] = assignment
     return response
+
+
+@app.get("/admin/proxy-subscriptions")
+def get_proxy_subscriptions(_=Depends(auth)):
+    return store.list_proxy_subscriptions()
+
+
+@app.post("/admin/proxy-subscriptions")
+def add_proxy_subscription(req: ProxySubscriptionRequest, _=Depends(auth)):
+    try:
+        url = validate_subscription_url(
+            req.url, allow_private=CFG.proxy_subscription_allow_private)
+    except ProxySubscriptionError as exc:
+        raise HTTPException(400, str(exc)) from None
+    subscription, created = store.upsert_proxy_subscription(
+        url=url,
+        label=req.label,
+        interval_minutes=req.interval_minutes,
+        enabled=req.enabled,
+        auto_assign=req.auto_assign,
+    )
+    refresh = None
+    if req.refresh_now:
+        try:
+            refresh = _refresh_proxy_subscription_sync(subscription["id"])
+        except ProxySubscriptionError as exc:
+            refresh = {"ok": False, "error": str(exc)}
+    return {
+        "created": created,
+        "subscription": _proxy_subscription_public(subscription["id"]),
+        "refresh": refresh,
+        **store.list_proxy_subscriptions(),
+    }
+
+
+@app.patch("/admin/proxy-subscriptions/{sid}")
+def patch_proxy_subscription(sid: str, req: ProxySubscriptionPatch,
+                             _=Depends(auth)):
+    fields = req.model_dump(exclude_unset=True)
+    refresh_now = bool(fields.pop("refresh_now", False))
+    if fields.get("url"):
+        try:
+            fields["url"] = validate_subscription_url(
+                fields["url"], allow_private=CFG.proxy_subscription_allow_private)
+        except ProxySubscriptionError as exc:
+            raise HTTPException(400, str(exc)) from None
+    try:
+        subscription = store.update_proxy_subscription(sid, **fields)
+    except ValueError as exc:
+        raise HTTPException(409, str(exc)) from None
+    if not subscription:
+        raise HTTPException(404, "代理订阅不存在")
+    refresh = None
+    if refresh_now:
+        try:
+            refresh = _refresh_proxy_subscription_sync(sid, force=True)
+        except ProxySubscriptionError as exc:
+            refresh = {"ok": False, "error": str(exc)}
+    return {
+        "subscription": _proxy_subscription_public(sid),
+        "refresh": refresh,
+        **store.list_proxy_subscriptions(),
+    }
+
+
+@app.post("/admin/proxy-subscriptions/{sid}/refresh")
+def refresh_proxy_subscription(sid: str, _=Depends(auth)):
+    try:
+        result = _refresh_proxy_subscription_sync(sid, force=True)
+    except ProxySubscriptionError as exc:
+        raise HTTPException(502, str(exc)) from None
+    if result.get("busy"):
+        raise HTTPException(409, "该订阅正在刷新，请稍后再试")
+    return {**result, **store.list_proxy_subscriptions()}
+
+
+@app.delete("/admin/proxy-subscriptions/{sid}")
+def delete_proxy_subscription(sid: str, force: bool = False, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        subscription = store.get_proxy_subscription(sid)
+        if not subscription:
+            raise HTTPException(404, "代理订阅不存在")
+        pool = store.list_proxy_pool()
+        exclusive_ids = {
+            proxy["id"] for proxy in pool["proxies"]
+            if sid in (proxy.get("subscription_ids") or [])
+            and not proxy.get("manual")
+            and len(proxy.get("subscription_ids") or []) == 1
+        }
+        busy = [
+            account["id"] for proxy in pool["proxies"]
+            if proxy["id"] in exclusive_ids
+            for account in (proxy.get("assigned_accounts") or [])
+            if account["id"] in ACCOUNT_POOL.busy_accounts
+        ]
+        if force and busy:
+            raise HTTPException(409, "该订阅的节点仍被正在执行任务的账号使用，请稍后再删除")
+        try:
+            deleted = store.delete_proxy_subscription(sid, force=force)
+        except ValueError as exc:
+            raise HTTPException(409, str(exc)) from None
+    if not deleted:
+        raise HTTPException(404, "代理订阅不存在")
+    return {"deleted": True, "id": sid, **store.list_proxy_subscriptions()}
 
 
 @app.post("/admin/proxy-pool/assign")
@@ -3638,6 +3910,36 @@ async def _keepalive_loop():
         await asyncio.sleep(900)
 
 
+async def _proxy_subscription_loop():
+    """按订阅配置定时拉取节点；网络操作放在工作线程，避免阻塞管理 API。"""
+    log.info("【代理订阅守护进程】已启动，按订阅周期自动刷新")
+    await asyncio.sleep(5)
+    while True:
+        if CFG.proxy_subscription_auto_refresh:
+            try:
+                due = store.due_proxy_subscriptions()
+            except Exception as exc:  # noqa: BLE001
+                log.warning("【代理订阅】读取待刷新列表失败: %s", type(exc).__name__)
+                due = []
+            for subscription in due:
+                sid = subscription["id"]
+                if not store.get_proxy_subscription(sid):
+                    continue
+                try:
+                    result = await asyncio.to_thread(
+                        _refresh_proxy_subscription_sync, sid, force=False)
+                    if result.get("ok"):
+                        log.info("【代理订阅】刷新完成 sid=%s", sid)
+                    elif result.get("busy"):
+                        log.info("【代理订阅】刷新忙碌，稍后重试 sid=%s", sid)
+                except ProxySubscriptionError as exc:
+                    log.warning("【代理订阅】刷新失败 sid=%s: %s", sid, exc)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("【代理订阅】刷新异常 sid=%s: %s",
+                                sid, type(exc).__name__)
+        await asyncio.sleep(30)
+
+
 @app.post("/admin/accounts/keepalive")
 async def trigger_keepalive_all(force: bool = True, _=Depends(auth)):
     """管理员手动触发一次全账号保活续期。"""
@@ -4009,6 +4311,7 @@ async def _startup():
         log.warning("【并行生成】最近的任务遇到过 muse.ai 过载，视频将先按并行模式生成")
     _init_api_key()
     asyncio.create_task(_keepalive_loop())
+    asyncio.create_task(_proxy_subscription_loop())
 
 
 @app.on_event("shutdown")

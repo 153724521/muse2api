@@ -10,6 +10,7 @@ import tempfile
 import threading
 import time
 import uuid
+from urllib.parse import urlsplit
 
 from proxy import public_proxy
 
@@ -192,8 +193,48 @@ class Store:
             entry.setdefault("last_error", "")
             entry.setdefault("last_ok", None)
             entry.setdefault("last_checked_at", None)
+            entry.setdefault("manual", True)
+            entry.setdefault("subscription_ids", [])
+            entry.setdefault("account_sync_pending", False)
+            entry.setdefault("account_sync_note", "")
         self.proxy_pool = [p for p in self.proxy_pool
                            if isinstance(p, dict) and p.get("server")]
+        raw_subscriptions = _read(cfg.proxy_subscriptions_file, [])
+        self.proxy_subscriptions: list[dict] = (
+            raw_subscriptions if isinstance(raw_subscriptions, list) else []
+        )
+        for subscription in self.proxy_subscriptions:
+            if not isinstance(subscription, dict):
+                continue
+            subscription.setdefault("id", "sub_" + uuid.uuid4().hex[:12])
+            subscription.setdefault("label", subscription.get("url") or "subscription")
+            subscription.setdefault("url", "")
+            subscription.setdefault("enabled", True)
+            subscription.setdefault("auto_assign", True)
+            subscription.setdefault(
+                "interval_minutes",
+                max(5, int(getattr(cfg, "proxy_subscription_refresh", 3600) or 3600) // 60),
+            )
+            subscription.setdefault("created_at", int(time.time()))
+            subscription.setdefault("updated_at", subscription["created_at"])
+            subscription.setdefault("last_checked_at", None)
+            subscription.setdefault("last_success_at", None)
+            subscription.setdefault("next_check_at", 0)
+            subscription.setdefault("last_error", "")
+            subscription.setdefault("node_count", 0)
+            subscription.setdefault("last_added", 0)
+            subscription.setdefault("last_updated", 0)
+            subscription.setdefault("last_removed", 0)
+            subscription.setdefault("last_unsupported", 0)
+            subscription.setdefault("last_invalid", 0)
+            subscription.setdefault("last_format", "")
+            subscription.setdefault("userinfo", "")
+            subscription.setdefault("etag", "")
+            subscription.setdefault("last_modified", "")
+        self.proxy_subscriptions = [
+            subscription for subscription in self.proxy_subscriptions
+            if isinstance(subscription, dict) and subscription.get("url")
+        ]
         self.seed_video_history_from_tasks()
 
     # ---------- 账号 ----------
@@ -264,6 +305,9 @@ class Store:
     def _write_proxy_pool(self):
         _write(self.cfg.proxy_pool_file, self.proxy_pool)
 
+    def _write_proxy_subscriptions(self):
+        _write(self.cfg.proxy_subscriptions_file, self.proxy_subscriptions)
+
     @staticmethod
     def _pool_proxy(entry: dict) -> dict:
         return {"server": entry["server"], "username": entry.get("username", ""),
@@ -276,6 +320,10 @@ class Store:
     def list_proxy_pool(self) -> dict:
         with _LOCK:
             now = int(time.time())
+            subscription_labels = {
+                subscription["id"]: subscription.get("label") or subscription["id"]
+                for subscription in self.proxy_subscriptions
+            }
             assignments: dict[str, list[dict]] = {}
             for account in self.accounts:
                 pid = account.get("proxy_pool_id")
@@ -306,6 +354,13 @@ class Store:
                     "last_ok": entry.get("last_ok"),
                     "last_checked_at": entry.get("last_checked_at"),
                     "healthy": healthy,
+                    "manual": bool(entry.get("manual", True)),
+                    "subscription_ids": list(entry.get("subscription_ids") or []),
+                    "subscription_labels": [
+                        subscription_labels[sid]
+                        for sid in (entry.get("subscription_ids") or [])
+                        if sid in subscription_labels
+                    ],
                     "assigned_accounts": assignments.get(entry["id"], []),
                 })
             stats = {
@@ -317,11 +372,276 @@ class Store:
             }
             return {"proxies": proxies, "stats": stats}
 
-    def import_proxy_pool(self, items: list[dict]) -> dict:
+    @staticmethod
+    def _public_subscription(subscription: dict, now: int | None = None) -> dict:
+        now = int(time.time() if now is None else now)
+        parsed = urlsplit(str(subscription.get("url") or ""))
+        host = parsed.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = f"[{host}]"
+        try:
+            port = parsed.port
+        except ValueError:
+            port = None
+        if port:
+            host = f"{host}:{port}"
+        url_hint = f"{parsed.scheme}://{host}/…" if host else ""
+        return {
+            "id": subscription["id"],
+            "label": subscription.get("label") or subscription["id"],
+            "url_hint": url_hint,
+            "enabled": bool(subscription.get("enabled", True)),
+            "auto_assign": bool(subscription.get("auto_assign", True)),
+            "interval_minutes": int(subscription.get("interval_minutes") or 60),
+            "created_at": subscription.get("created_at"),
+            "updated_at": subscription.get("updated_at"),
+            "last_checked_at": subscription.get("last_checked_at"),
+            "last_success_at": subscription.get("last_success_at"),
+            "next_check_at": int(subscription.get("next_check_at") or 0),
+            "refresh_due": bool(
+                subscription.get("enabled", True)
+                and int(subscription.get("next_check_at") or 0) <= now
+            ),
+            "last_error": subscription.get("last_error") or "",
+            "node_count": int(subscription.get("node_count") or 0),
+            "last_added": int(subscription.get("last_added") or 0),
+            "last_updated": int(subscription.get("last_updated") or 0),
+            "last_removed": int(subscription.get("last_removed") or 0),
+            "last_unsupported": int(subscription.get("last_unsupported") or 0),
+            "last_invalid": int(subscription.get("last_invalid") or 0),
+            "last_format": subscription.get("last_format") or "",
+            "userinfo": subscription.get("userinfo") or "",
+        }
+
+    def list_proxy_subscriptions(self) -> dict:
+        with _LOCK:
+            now = int(time.time())
+            subscriptions = [
+                self._public_subscription(subscription, now)
+                for subscription in self.proxy_subscriptions
+            ]
+            return {
+                "subscriptions": subscriptions,
+                "stats": {
+                    "total": len(subscriptions),
+                    "enabled": sum(1 for item in subscriptions if item["enabled"]),
+                    "errors": sum(1 for item in subscriptions if item["last_error"]),
+                    "nodes": sum(item["node_count"] for item in subscriptions),
+                },
+            }
+
+    def get_proxy_subscription(self, sid: str) -> dict | None:
+        with _LOCK:
+            subscription = next(
+                (item for item in self.proxy_subscriptions if item["id"] == sid), None)
+            return dict(subscription) if subscription else None
+
+    def upsert_proxy_subscription(self, *, url: str, label: str = "",
+                                  interval_minutes: int | None = None,
+                                  enabled: bool = True,
+                                  auto_assign: bool = True) -> tuple[dict, bool]:
+        with _LOCK:
+            now = int(time.time())
+            existing = next(
+                (item for item in self.proxy_subscriptions
+                 if item.get("url") == url), None)
+            default_interval = max(
+                5, int(getattr(self.cfg, "proxy_subscription_refresh", 3600) or 3600) // 60)
+            interval = max(5, min(10080, int(interval_minutes or default_interval)))
+            if existing:
+                changed = False
+                if label and existing.get("label") != label:
+                    existing["label"] = label
+                    changed = True
+                if existing.get("enabled", True) != enabled:
+                    existing["enabled"] = enabled
+                    changed = True
+                if existing.get("auto_assign", True) != auto_assign:
+                    existing["auto_assign"] = auto_assign
+                    changed = True
+                if int(existing.get("interval_minutes") or 0) != interval:
+                    existing["interval_minutes"] = interval
+                    changed = True
+                if changed:
+                    existing["updated_at"] = now
+                    self._write_proxy_subscriptions()
+                return dict(existing), False
+            parsed = urlsplit(url)
+            subscription = {
+                "id": "sub_" + uuid.uuid4().hex[:12],
+                "label": label or parsed.hostname or "subscription",
+                "url": url,
+                "enabled": bool(enabled),
+                "auto_assign": bool(auto_assign),
+                "interval_minutes": interval,
+                "created_at": now,
+                "updated_at": now,
+                "last_checked_at": None,
+                "last_success_at": None,
+                "next_check_at": 0,
+                "last_error": "",
+                "node_count": 0,
+                "last_added": 0,
+                "last_updated": 0,
+                "last_removed": 0,
+                "last_unsupported": 0,
+                "last_invalid": 0,
+                "last_format": "",
+                "userinfo": "",
+                "etag": "",
+                "last_modified": "",
+            }
+            self.proxy_subscriptions.append(subscription)
+            self._write_proxy_subscriptions()
+            return dict(subscription), True
+
+    def update_proxy_subscription(self, sid: str, **fields) -> dict | None:
+        allowed = {"label", "url", "interval_minutes", "enabled", "auto_assign"}
+        with _LOCK:
+            subscription = next(
+                (item for item in self.proxy_subscriptions if item["id"] == sid), None)
+            if not subscription:
+                return None
+            changed = False
+            if "url" in fields and fields["url"]:
+                url = str(fields["url"]).strip()
+                if url != subscription.get("url"):
+                    duplicate = next(
+                        (item for item in self.proxy_subscriptions
+                         if item["id"] != sid and item.get("url") == url), None)
+                    if duplicate:
+                        raise ValueError("该订阅链接已存在")
+                    subscription["url"] = url
+                    subscription["etag"] = ""
+                    subscription["last_modified"] = ""
+                    subscription["next_check_at"] = 0
+                    subscription["last_error"] = ""
+                    changed = True
+            for key in allowed - {"url"}:
+                if key not in fields or fields[key] is None:
+                    continue
+                value = fields[key]
+                if key == "interval_minutes":
+                    value = max(5, min(10080, int(value)))
+                elif key in ("enabled", "auto_assign"):
+                    value = bool(value)
+                elif key == "label":
+                    value = str(value).strip()
+                if subscription.get(key) != value:
+                    subscription[key] = value
+                    changed = True
+            if changed:
+                subscription["updated_at"] = int(time.time())
+                self._write_proxy_subscriptions()
+            return dict(subscription)
+
+    def mark_proxy_subscription_refresh(self, sid: str, *, ok: bool, error: str = "",
+                                        node_count: int | None = None,
+                                        added: int = 0, updated: int = 0,
+                                        removed: int = 0, unsupported: int = 0,
+                                        invalid: int = 0, fmt: str = "",
+                                        etag: str | None = None,
+                                        last_modified: str | None = None,
+                                        userinfo: str | None = None,
+                                        not_modified: bool = False) -> dict | None:
+        with _LOCK:
+            subscription = next(
+                (item for item in self.proxy_subscriptions if item["id"] == sid), None)
+            if not subscription:
+                return None
+            now = int(time.time())
+            subscription["last_checked_at"] = now
+            if ok:
+                subscription["last_success_at"] = now
+                subscription["last_error"] = ""
+                interval = max(5, int(subscription.get("interval_minutes") or 60))
+                subscription["next_check_at"] = now + interval * 60
+                if not not_modified:
+                    if node_count is not None:
+                        subscription["node_count"] = int(node_count)
+                    subscription["last_added"] = int(added)
+                    subscription["last_updated"] = int(updated)
+                    subscription["last_removed"] = int(removed)
+                    subscription["last_unsupported"] = int(unsupported)
+                    subscription["last_invalid"] = int(invalid)
+                    subscription["last_format"] = str(fmt or "")
+                if etag is not None:
+                    subscription["etag"] = str(etag or "")
+                if last_modified is not None:
+                    subscription["last_modified"] = str(last_modified or "")
+                if userinfo is not None:
+                    subscription["userinfo"] = str(userinfo or "")[:500]
+            else:
+                subscription["last_error"] = str(error or "订阅刷新失败")[:300]
+                interval = max(5, int(subscription.get("interval_minutes") or 60))
+                subscription["next_check_at"] = now + max(60, min(interval * 60, 300))
+            self._write_proxy_subscriptions()
+            return dict(subscription)
+
+    def due_proxy_subscriptions(self, now: int | None = None) -> list[dict]:
+        current = int(time.time() if now is None else now)
+        with _LOCK:
+            return [
+                dict(subscription) for subscription in self.proxy_subscriptions
+                if subscription.get("enabled", True)
+                and int(subscription.get("next_check_at") or 0) <= current
+            ]
+
+    def delete_proxy_subscription(self, sid: str, force: bool = False) -> bool:
+        with _LOCK:
+            subscription = next(
+                (item for item in self.proxy_subscriptions if item["id"] == sid), None)
+            if not subscription:
+                return False
+            exclusive = [
+                entry for entry in self.proxy_pool
+                if sid in (entry.get("subscription_ids") or [])
+                and not entry.get("manual", True)
+                and len(entry.get("subscription_ids") or []) == 1
+            ]
+            assigned = [
+                account for account in self.accounts
+                if account.get("proxy_pool_id") in {entry["id"] for entry in exclusive}
+            ]
+            if assigned and not force:
+                raise ValueError("该订阅的节点仍被账号使用，请先轮换或强制删除")
+            if force:
+                for account in assigned:
+                    account["proxy"] = {}
+                    account["proxy_pool_id"] = ""
+                    account["enabled"] = False
+                    account["ok"] = None
+                    account["proxy_status"] = {}
+                    account["note"] = "代理订阅已删除；为避免直连，账号已禁用"
+                if assigned:
+                    _write(self.cfg.accounts_file, self.accounts)
+            remove_ids = {entry["id"] for entry in exclusive}
+            self.proxy_pool = [
+                entry for entry in self.proxy_pool
+                if entry["id"] not in remove_ids
+            ]
+            for entry in self.proxy_pool:
+                subscription_ids = entry.get("subscription_ids") or []
+                if sid in subscription_ids:
+                    entry["subscription_ids"] = [
+                        item for item in subscription_ids if item != sid
+                    ]
+            self.proxy_subscriptions = [
+                item for item in self.proxy_subscriptions if item["id"] != sid
+            ]
+            self._write_proxy_pool()
+            self._write_proxy_subscriptions()
+            return True
+
+    def _upsert_proxy_pool_items(self, items: list[dict],
+                                 subscription_id: str = "",
+                                 protected_account_ids: set[str] | list[str] | None = None
+                                 ) -> dict:
         with _LOCK:
             by_key = {self._pool_identity(p.get("server"), p.get("username")): p
                       for p in self.proxy_pool}
             added = updated = 0
+            accounts_changed = False
             now = int(time.time())
             for item in items:
                 server = str(item.get("server") or "").strip()
@@ -334,19 +654,46 @@ class Store:
                 existing = by_key.get(key)
                 if existing:
                     changed = False
-                    if password and existing.get("password") != password:
-                        existing["password"] = password
-                        changed = True
-                    if label and existing.get("label") != label:
-                        existing["label"] = label
-                        changed = True
-                    if not existing.get("enabled", True):
-                        existing["enabled"] = True
-                        changed = True
-                    if int(existing.get("cooldown_until") or 0) > now:
-                        existing["cooldown_until"] = 0
-                        existing["last_error"] = ""
-                        changed = True
+                    if subscription_id:
+                        source_ids = existing.setdefault("subscription_ids", [])
+                        if subscription_id not in source_ids:
+                            source_ids.append(subscription_id)
+                            changed = True
+                        if existing.get("password") != password:
+                            existing["password"] = password
+                            existing["fail_count"] = 0
+                            existing["cooldown_until"] = 0
+                            existing["last_error"] = ""
+                            accounts_changed |= self._sync_pool_account_proxy(
+                                existing, "订阅节点认证已更新，请重新测试",
+                                protected_account_ids)
+                            changed = True
+                        if label and existing.get("label") != label:
+                            existing["label"] = label
+                            changed = True
+                        if not existing.get("enabled", True):
+                            existing["enabled"] = True
+                            existing["cooldown_until"] = 0
+                            existing["last_error"] = ""
+                            changed = True
+                    else:
+                        existing["manual"] = True
+                        if password and existing.get("password") != password:
+                            existing["password"] = password
+                            accounts_changed |= self._sync_pool_account_proxy(
+                                existing, "代理池节点认证已更新，请重新测试",
+                                protected_account_ids)
+                            changed = True
+                        if label and existing.get("label") != label:
+                            existing["label"] = label
+                            changed = True
+                        if not existing.get("enabled", True):
+                            existing["enabled"] = True
+                            changed = True
+                        if int(existing.get("cooldown_until") or 0) > now:
+                            existing["cooldown_until"] = 0
+                            existing["last_error"] = ""
+                            changed = True
                     if changed:
                         updated += 1
                     continue
@@ -365,12 +712,82 @@ class Store:
                     "last_error": "",
                     "last_ok": None,
                     "last_checked_at": None,
+                    "manual": not bool(subscription_id),
+                    "subscription_ids": [subscription_id] if subscription_id else [],
+                    "account_sync_pending": False,
+                    "account_sync_note": "",
                 }
                 self.proxy_pool.append(entry)
                 by_key[key] = entry
                 added += 1
             self._write_proxy_pool()
+            if accounts_changed:
+                _write(self.cfg.accounts_file, self.accounts)
             return {"added": added, "updated": updated, "total": len(self.proxy_pool)}
+
+    def import_proxy_pool(self, items: list[dict],
+                          protected_account_ids: set[str] | list[str] | None = None
+                          ) -> dict:
+        return self._upsert_proxy_pool_items(
+            items, protected_account_ids=protected_account_ids)
+
+    def apply_proxy_subscription(self, sid: str, items: list[dict],
+                                 protected_account_ids: set[str] | list[str] | None = None
+                                 ) -> dict:
+        with _LOCK:
+            subscription = next(
+                (item for item in self.proxy_subscriptions if item["id"] == sid), None)
+            if not subscription:
+                raise ValueError("代理订阅不存在")
+            result = self._upsert_proxy_pool_items(
+                items, subscription_id=sid,
+                protected_account_ids=protected_account_ids)
+            desired = {
+                self._pool_identity(item.get("server"), item.get("username"))
+                for item in items if item.get("server")
+            }
+            removed = 0
+            orphaned_accounts = []
+            for entry in list(self.proxy_pool):
+                source_ids = list(entry.get("subscription_ids") or [])
+                if sid not in source_ids:
+                    continue
+                key = self._pool_identity(entry.get("server"), entry.get("username"))
+                if key in desired:
+                    continue
+                source_ids = [item for item in source_ids if item != sid]
+                entry["subscription_ids"] = source_ids
+                removed += 1
+                has_other_source = bool(source_ids) or bool(entry.get("manual", True))
+                if has_other_source:
+                    continue
+                assigned = [
+                    account for account in self.accounts
+                    if account.get("proxy_pool_id") == entry["id"]
+                ]
+                if assigned:
+                    entry["enabled"] = False
+                    entry["cooldown_until"] = 0
+                    entry["last_error"] = "订阅已移除该节点"
+                    orphaned_accounts.extend(account["id"] for account in assigned)
+                else:
+                    self.proxy_pool = [
+                        candidate for candidate in self.proxy_pool
+                        if candidate["id"] != entry["id"]
+                    ]
+            for entry in list(self.proxy_pool):
+                if entry.get("manual", True) or entry.get("subscription_ids"):
+                    continue
+                if any(account.get("proxy_pool_id") == entry["id"]
+                       for account in self.accounts):
+                    continue
+                self.proxy_pool = [
+                    candidate for candidate in self.proxy_pool
+                    if candidate["id"] != entry["id"]
+                ]
+            self._write_proxy_pool()
+            return {**result, "removed": removed,
+                    "orphaned_accounts": orphaned_accounts}
 
     def _assign_pool_proxy(self, account: dict, entry: dict, now: int):
         account["proxy"] = self._pool_proxy(entry)
@@ -387,6 +804,56 @@ class Store:
             account["video_cooldown_cleared_at"] = now
         entry["last_used"] = now
         entry["use_count"] = int(entry.get("use_count") or 0) + 1
+
+    def _sync_pool_account_proxy(self, entry: dict, note: str,
+                                 protected_account_ids: set[str] | list[str] | None = None
+                                 ) -> bool:
+        proxy = self._pool_proxy(entry)
+        protected = set(protected_account_ids or ())
+        changed = False
+        pending = False
+        for account in self.accounts:
+            if account.get("proxy_pool_id") != entry["id"]:
+                continue
+            if account.get("proxy") == proxy:
+                continue
+            if account["id"] in protected:
+                pending = True
+                continue
+            account["proxy"] = dict(proxy)
+            account["ok"] = None
+            account["checked_at"] = 0
+            account["last_keepalive"] = 0
+            account["synced_at"] = 0
+            account["proxy_status"] = {}
+            account["note"] = note
+            changed = True
+        entry["account_sync_pending"] = pending
+        entry["account_sync_note"] = note if pending else ""
+        return changed
+
+    def reconcile_proxy_pool_accounts(self,
+                                      exclude_ids: set[str] | list[str] | None = None
+                                      ) -> int:
+        """Apply deferred pool credential updates once accounts are no longer busy."""
+        with _LOCK:
+            protected = set(exclude_ids or ())
+            changed = 0
+            pool_changed = False
+            for entry in self.proxy_pool:
+                if not entry.get("account_sync_pending"):
+                    continue
+                before = bool(entry.get("account_sync_pending"))
+                changed += int(self._sync_pool_account_proxy(
+                    entry, entry.get("account_sync_note") or "代理池认证已更新，请重新测试",
+                    protected))
+                if before != bool(entry.get("account_sync_pending")):
+                    pool_changed = True
+            if changed:
+                _write(self.cfg.accounts_file, self.accounts)
+            if pool_changed:
+                self._write_proxy_pool()
+            return changed
 
     def assign_proxy_pool(self, *, only_missing: bool = True,
                           overwrite_manual: bool = False,
@@ -492,6 +959,31 @@ class Store:
             self._write_proxy_pool()
             return {"rotated": True, "from_proxy_id": current,
                     "to_proxy_id": entry["id"], "account": self.public_account(account)}
+
+    def rotate_orphaned_proxy_accounts(self,
+                                       exclude_ids: set[str] | list[str] | None = None
+                                       ) -> list[dict]:
+        """Retry rotation for accounts left on a node removed by a subscription."""
+        with _LOCK:
+            protected = set(exclude_ids or ())
+            results = []
+            for account in list(self.accounts):
+                if account["id"] in protected:
+                    continue
+                entry = next((item for item in self.proxy_pool
+                              if item["id"] == account.get("proxy_pool_id")), None)
+                if (not entry or entry.get("manual", True)
+                        or entry.get("subscription_ids")
+                        or entry.get("last_error") != "订阅已移除该节点"):
+                    continue
+                result = self.rotate_account_proxy(account["id"])
+                if result.get("rotated"):
+                    results.append({
+                        "account_id": account["id"],
+                        "from_proxy_id": result.get("from_proxy_id"),
+                        "to_proxy_id": result.get("to_proxy_id"),
+                    })
+            return results
 
     def record_proxy_failure(self, aid: str, reason: str = "") -> dict | None:
         with _LOCK:

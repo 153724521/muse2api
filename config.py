@@ -141,6 +141,24 @@ class Config:
         default_factory=lambda: _env("MUSE2API_PROXY_POOL_AUTO_ASSIGN", "1").strip() != "0")
     proxy_pool_cooldown: int = field(
         default_factory=lambda: max(30, int(_env("MUSE2API_PROXY_POOL_COOLDOWN", "600"))))
+    # 订阅链接由服务端定时拉取；只在后台刷新时生效，手动刷新不受此开关限制。
+    proxy_subscription_auto_refresh: bool = field(
+        default_factory=lambda: _env("MUSE2API_PROXY_SUBSCRIPTION_AUTO_REFRESH", "1").strip() != "0")
+    proxy_subscription_refresh: int = field(
+        default_factory=lambda: max(300, int(_env("MUSE2API_PROXY_SUBSCRIPTION_REFRESH", "3600"))))
+    proxy_subscription_timeout: int = field(
+        default_factory=lambda: max(3, int(_env("MUSE2API_PROXY_SUBSCRIPTION_TIMEOUT", "20"))))
+    proxy_subscription_max_bytes: int = field(
+        default_factory=lambda: max(
+            64 * 1024,
+            int(_env("MUSE2API_PROXY_SUBSCRIPTION_MAX_BYTES", "2000000")),
+        ))
+    proxy_subscription_allow_private: bool = field(
+        default_factory=lambda: _env(
+            "MUSE2API_PROXY_SUBSCRIPTION_ALLOW_PRIVATE", "0").strip() == "1")
+    proxy_subscription_user_agent: str = field(
+        default_factory=lambda: _env(
+            "MUSE2API_PROXY_SUBSCRIPTION_USER_AGENT", "clash.meta"))
 
     # 存储清理：临时下载目录默认保留 2 小时；历史媒体默认 0（永久保留，可按天数开启自动清理）
     download_temp_ttl: int = field(
@@ -172,6 +190,10 @@ class Config:
     @property
     def proxy_pool_file(self) -> str:
         return os.path.join(self.data_dir, "proxy-pool.json")
+
+    @property
+    def proxy_subscriptions_file(self) -> str:
+        return os.path.join(self.data_dir, "proxy-subscriptions.json")
 
     @property
     def tasks_file(self) -> str:

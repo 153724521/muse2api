@@ -867,6 +867,42 @@
       </table></div>
     </div>
 
+    <div class="card" id="proxySubscriptionCard">
+      <div class="card-bar">
+        <div class="card-bar-left">
+          <h3 style="margin:0">
+            <svg class="h-ic" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h10"/><path d="M18 15v6M15 18h6"/></svg>
+            代理订阅 <span class="tag" id="proxySubscriptionCount">0</span>
+          </h3>
+          <span class="badge info" id="proxySubscriptionBadge" style="font-size:11px">等待添加</span>
+        </div>
+      </div>
+      <div class="hint">
+        支持 HTTP(S) 订阅链接，自动解析 Clash YAML、sing-box JSON、Base64 订阅和每行一个代理链接。
+        当前浏览器传输只支持 HTTP/SOCKS5 节点，VMess、VLESS、Trojan、Shadowsocks 节点会被跳过并显示数量。
+        定时刷新会合并节点、保留手动节点，并自动处理被订阅移除的绑定节点。
+      </div>
+      <div style="display:grid;grid-template-columns:minmax(280px,2fr) minmax(160px,1fr) 150px;gap:10px;margin-top:10px">
+        <input id="proxySubscriptionUrl" type="url" placeholder="https://provider.example/subscribe?token=..." autocomplete="off">
+        <input id="proxySubscriptionLabel" type="text" placeholder="订阅标签，例如 主力节点" autocomplete="off">
+        <input id="proxySubscriptionInterval" type="number" min="5" max="10080" value="60" title="自动刷新间隔（分钟）">
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px">
+        <label style="display:flex;gap:6px;align-items:center;margin:0;font-weight:400">
+          <input type="checkbox" id="proxySubscriptionAutoAssign" checked style="width:auto">
+          刷新后自动分配给未配置账号
+        </label>
+        <button class="primary" id="proxySubscriptionAddBtn" onclick="addProxySubscription()">添加并刷新</button>
+        <span class="hint" id="proxySubscriptionMessage" style="margin:0"></span>
+      </div>
+      <div class="tblwrap" style="margin-top:12px"><table>
+        <thead><tr>
+          <th>订阅</th><th>地址</th><th>状态</th><th>节点</th><th>操作</th>
+        </tr></thead>
+        <tbody id="proxySubscriptionBody"><tr><td colspan="5" class="empty">暂无代理订阅</td></tr></tbody>
+      </table></div>
+    </div>
+
     <div class="card">
       <div class="card-bar">
         <div class="card-bar-left">
@@ -2645,6 +2681,7 @@ function expiryBadge(a){
 /* ================= 账号池 ================= */
 let accounts = [];
 let proxyPool = [];
+let proxySubscriptions = [];
 
 function proxyStatus(account){
   if (!account.proxy) return '';
@@ -2671,12 +2708,18 @@ function renderProxyPool(){
   }
   $('proxyPoolBody').innerHTML = proxies.map(p => {
     const names = (p.assigned_accounts || []).map(a => esc(a.label)).join('、') || '未分配';
+    const sources = [];
+    if (p.manual) sources.push('手动');
+    for (const label of (p.subscription_labels || [])) sources.push('订阅：' + esc(label));
+    const sourceLine = sources.length
+      ? `<div class="mono" style="font-size:10px;color:var(--muted)">来源：${sources.join('、')}</div>`
+      : '';
     const health = p.cooldown_left > 0
       ? `<span class="badge warn" title="${esc(p.last_error || '')}">冷却 ${fmtCooldownLeft(p.cooldown_left)}</span>`
       : p.healthy ? '<span class="badge ok">可用</span>' : '<span class="badge mute">停用</span>';
     const fail = p.fail_count ? `<div class="mono" style="font-size:10px;color:var(--muted)">失败 ${p.fail_count} 次</div>` : '';
     return `<tr>
-      <td><b>${esc(p.label)}</b><div class="mono">${esc(p.id)}</div></td>
+      <td><b>${esc(p.label)}</b><div class="mono">${esc(p.id)}</div>${sourceLine}</td>
       <td class="mono">${esc(p.server)}${p.username ? '<div style="color:var(--muted)">用户：' + esc(p.username) + '</div>' : ''}</td>
       <td>${names}</td>
       <td>${health}${fail}</td>
@@ -2692,6 +2735,140 @@ async function loadProxyPool(){
     renderProxyPool();
   }catch(e){
     if (authOK !== false) $('proxyPoolMessage').textContent = '代理池加载失败：' + e.message;
+  }
+}
+
+function renderProxySubscriptions(){
+  const subscriptions = proxySubscriptions || [];
+  $('proxySubscriptionCount').textContent = subscriptions.length;
+  const errors = subscriptions.filter(s => s.last_error).length;
+  const enabled = subscriptions.filter(s => s.enabled).length;
+  $('proxySubscriptionBadge').className = 'badge ' + (errors ? 'warn' : subscriptions.length ? 'ok' : 'mute');
+  $('proxySubscriptionBadge').textContent = subscriptions.length
+    ? `启用 ${enabled} · 异常 ${errors}`
+    : '等待添加';
+  if (!subscriptions.length){
+    $('proxySubscriptionBody').innerHTML = '<tr><td colspan="5" class="empty">暂无代理订阅</td></tr>';
+    return;
+  }
+  $('proxySubscriptionBody').innerHTML = subscriptions.map(s => {
+    const state = !s.enabled
+      ? '<span class="badge mute">已停用</span>'
+      : s.last_error
+        ? `<span class="badge bad" title="${esc(s.last_error)}">刷新失败</span>`
+        : s.refresh_due
+          ? '<span class="badge warn">待刷新</span>'
+          : '<span class="badge ok">已同步</span>';
+    const checked = s.last_checked_at
+      ? `<div class="mono" style="font-size:10px;color:var(--muted)">上次 ${ago(s.last_checked_at)}</div>`
+      : '<div class="mono" style="font-size:10px;color:var(--muted)">尚未刷新</div>';
+    const next = s.enabled && s.next_check_at
+      ? `<div class="mono" style="font-size:10px;color:var(--muted)">下次 ${fmtTime(s.next_check_at)}</div>`
+      : '';
+    const unsupported = s.last_unsupported
+      ? `<div class="mono" style="font-size:10px;color:var(--muted)">跳过 ${s.last_unsupported} 个不支持的节点</div>`
+      : '';
+    return `<tr>
+      <td><b>${esc(s.label)}</b><div class="mono">${esc(s.id)}</div></td>
+      <td class="mono">${esc(s.url_hint || '—')}</td>
+      <td>${state}${checked}${next}${s.last_error ? `<div class="mono" style="font-size:10px;color:var(--bad);max-width:260px;white-space:normal">${esc(s.last_error)}</div>` : ''}</td>
+      <td><b>${s.node_count || 0}</b><div class="mono" style="font-size:10px;color:var(--muted)">每 ${s.interval_minutes} 分钟</div>${unsupported}</td>
+      <td>
+        <button class="ghost mini" onclick="refreshProxySubscription('${esc(s.id)}')">刷新</button>
+        <button class="ghost mini" onclick="toggleProxySubscription('${esc(s.id)}', ${s.enabled ? 'false' : 'true'})">${s.enabled ? '停用' : '启用'}</button>
+        <button class="ghost mini" onclick="deleteProxySubscription('${esc(s.id)}')">删除</button>
+      </td>
+    </tr>`;
+  }).join('');
+}
+
+async function loadProxySubscriptions(){
+  try{
+    const d = await api('/admin/proxy-subscriptions');
+    proxySubscriptions = d.subscriptions || [];
+    renderProxySubscriptions();
+  }catch(e){
+    if (authOK !== false) $('proxySubscriptionMessage').textContent = '订阅加载失败：' + e.message;
+  }
+}
+
+async function addProxySubscription(){
+  const url = $('proxySubscriptionUrl').value.trim();
+  if (!url){ toast('请先填写订阅链接', 'warn'); return; }
+  const btn = $('proxySubscriptionAddBtn');
+  btn.disabled = true;
+  $('proxySubscriptionMessage').textContent = '正在拉取订阅…';
+  try{
+    const interval = Number($('proxySubscriptionInterval').value) || 60;
+    const r = await api('/admin/proxy-subscriptions', {
+      method: 'POST',
+      body: JSON.stringify({
+        url,
+        label: $('proxySubscriptionLabel').value.trim(),
+        interval_minutes: interval,
+        enabled: true,
+        auto_assign: $('proxySubscriptionAutoAssign').checked,
+        refresh_now: true,
+      }),
+    });
+    $('proxySubscriptionUrl').value = '';
+    $('proxySubscriptionLabel').value = '';
+    if (r.refresh?.ok){
+      $('proxySubscriptionMessage').textContent =
+        `已解析 ${r.refresh.subscription?.node_count || 0} 个节点` +
+        (r.refresh.assignment?.assigned ? `，自动分配 ${r.refresh.assignment.assigned} 个账号` : '');
+      toast(r.created ? '代理订阅已添加' : '代理订阅已更新', 'ok');
+    }else{
+      const error = r.refresh?.error || '未知错误';
+      $('proxySubscriptionMessage').textContent = '订阅已保存，但刷新失败：' + error;
+      toast('订阅已保存，但刷新失败', 'warn');
+    }
+    loadPool();
+  }catch(e){
+    $('proxySubscriptionMessage').textContent = '';
+    toast('添加订阅失败：' + e.message, 'bad');
+  }finally{
+    btn.disabled = false;
+  }
+}
+
+async function refreshProxySubscription(sid){
+  try{
+    const r = await api('/admin/proxy-subscriptions/' + encodeURIComponent(sid) + '/refresh', {method:'POST'});
+    if (r.not_modified){
+      toast('订阅内容没有变化', 'info');
+    }else{
+      const assigned = r.assignment?.assigned || 0;
+      toast(`订阅已刷新，新增 ${r.applied?.added || 0} 个节点` + (assigned ? `，分配 ${assigned} 个账号` : ''), 'ok');
+    }
+    loadPool();
+  }catch(e){
+    toast('刷新订阅失败：' + e.message, 'bad');
+    loadProxySubscriptions();
+  }
+}
+
+async function toggleProxySubscription(sid, enabled){
+  try{
+    await api('/admin/proxy-subscriptions/' + encodeURIComponent(sid), {
+      method: 'PATCH',
+      body: JSON.stringify({enabled}),
+    });
+    toast(enabled ? '订阅已启用' : '订阅已停用', 'ok');
+    loadProxySubscriptions();
+  }catch(e){
+    toast('更新订阅失败：' + e.message, 'bad');
+  }
+}
+
+async function deleteProxySubscription(sid){
+  if (!confirm('删除这个代理订阅及其未绑定的节点？仍被账号绑定的节点需要先轮换。')) return;
+  try{
+    await api('/admin/proxy-subscriptions/' + encodeURIComponent(sid), {method:'DELETE'});
+    toast('代理订阅已删除', 'ok');
+    loadPool();
+  }catch(e){
+    toast('删除订阅失败：' + e.message, 'bad');
   }
 }
 
@@ -2770,6 +2947,7 @@ async function loadPool(){
     const d = await api('/admin/accounts');
     accounts = d.accounts || [];
     loadProxyPool();
+    loadProxySubscriptions();
     const st = d.stats || {};
     $('sTotal').textContent = st.total ?? accounts.length;
     $('sOk').textContent    = st.healthy ?? 0;

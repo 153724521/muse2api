@@ -333,7 +333,7 @@ Extension 1.0.3 requires a manual reload in every browser profile. Update checks
 2. 立即点击 **测试连通性 / Test connection**，无需先保存或重新打开窗口。结果分别显示代理连通性、出口 IP 与 Muse 会话状态；测试不同的未保存配置不会改变账号已保存的代理、健康状态或代理检测记录；测试内容与已保存代理一致时会更新该代理的检测记录。确认后再点击 **保存 / Save**，下次请求生效。
 3. 继续使用账号的 **测试 / Test** 按钮，确认浏览器能加载聊天输入框。会话验证成功不保证上游一定允许某次图片或视频生成。
 
-支持 HTTP 代理端点（可选 Basic 认证）与 SOCKS5 代理端点（可选用户名/密码认证），例如 `http://proxy.example.com:8080`、`socks5://proxy.example.com:1080` 或 `socks5h://proxy.example.com:1080`。SOCKS5 的目标主机名经代理解析；HTTPS 网站照常支持。**HTTPS 代理端点、VLESS、VMess 与订阅链接暂不支持直接填写**；使用 Clash/Mihomo 等工具时，应填部署服务器可访问的 HTTP 或 SOCKS5 代理入口。`127.0.0.1:7890` 指的是部署服务器自身，不是导入 Cookie 的电脑。没有配置代理的旧账号保持原有网络行为。
+支持 HTTP 代理端点（可选 Basic 认证）与 SOCKS5 代理端点（可选用户名/密码认证），例如 `http://proxy.example.com:8080`、`socks5://proxy.example.com:1080` 或 `socks5h://proxy.example.com:1080`。SOCKS5 的目标主机名经代理解析；HTTPS 网站照常支持。**单个账号的代理字段仍不支持 HTTPS 代理端点、VLESS、VMess 或订阅链接直接填写**；订阅链接请使用下方代理池的「代理订阅」功能，由服务端拉取并解析其中的 HTTP/SOCKS5 节点。使用 Clash/Mihomo 等工具时，也可以直接填部署服务器可访问的 HTTP 或 SOCKS5 代理入口。`127.0.0.1:7890` 指的是部署服务器自身，不是导入 Cookie 的电脑。没有配置代理的旧账号保持原有网络行为。
 
 聊天、生图、视频、浏览器下载、账号检测、额度查询、会话续签与 VM 唤醒使用账号代理。代理断线、认证失败或浏览器上下文创建失败会报告错误，**不会静默回退直连**。账号切换同时切换代理。外部参考图在账号选取前按现有安全策略预取，继续执行公网地址、重定向与 DNS 重绑定防护，不承诺任意参考图 URL 都通过账号代理。
 
@@ -374,7 +374,7 @@ Authorization: Bearer <MUSE2API_KEY>
 
 该测试通过所选代理访问无 Cookie 的 HTTPS 出口检测，再验证 Muse 会话；返回的 `proxy_reachable`、`exit_ip`、`session_ok` 与 `workspace_status` 分别表示各层结果。既无临时配置又无已保存代理时返回 400，账号忙碌时返回 409。此操作不生成内容，也不消耗图片/视频生成额度。
 
-**English:** Each account can use its own HTTP proxy with optional Basic authentication or a SOCKS5 proxy with optional username/password authentication. Select **Use a proxy**, paste a full URL such as `socks5://your-user:your-password@proxy.example.com:1080`, and click **Test connection** immediately. Saving and reopening are not required. Tests of a different unsaved route leave the saved route, account health and saved test status unchanged. Testing the exact saved configuration updates its connectivity record; click **Save** separately to apply the route. Manual credential fields remain optional. Credentials in the URL take precedence; percent-encode special characters. Both `socks5://` and `socks5h://` proxy origins are accepted, and target hostnames are resolved by the proxy. HTTPS sites are supported; HTTPS proxy endpoints, VLESS/VMess and subscription URLs are not supported directly. The proxy address must be reachable from the deployment server. A proxy failure never falls back to direct access. Unconfigured accounts retain their existing network behavior. Active accounts cannot change proxies (HTTP 409); the next request recreates the context after a saved change. Keep the password blank only to preserve it with an unchanged server and username. Neither API responses nor logs expose it. Saving the exact configuration may adopt a server-observed result from the last five minutes in the same process, bound to the account, route, credentials and cookies. Changed/expired inputs never inherit success, and failed results remain failed. The test API accepts an optional `{"proxy":{"server":"socks5://your-user:your-password@proxy.example.com:1080"}}` body for a draft test; an empty body retains saved-proxy testing. The proxy test reports connectivity, egress IP and Muse session status separately; it does not prove generation capability or replace the account's browser test.
+**English:** Each account can use its own HTTP proxy with optional Basic authentication or a SOCKS5 proxy with optional username/password authentication. Select **Use a proxy**, paste a full URL such as `socks5://your-user:your-password@proxy.example.com:1080`, and click **Test connection** immediately. Saving and reopening are not required. Tests of a different unsaved route leave the saved route, account health and saved test status unchanged. Testing the exact saved configuration updates its connectivity record; click **Save** separately to apply the route. Manual credential fields remain optional. Credentials in the URL take precedence; percent-encode special characters. Both `socks5://` and `socks5h://` proxy origins are accepted, and target hostnames are resolved by the proxy. HTTPS sites are supported; HTTPS proxy endpoints, VLESS/VMess and subscription URLs are not supported directly in the single-account proxy field. Use the proxy-pool **Proxy subscriptions** feature below for subscription URLs; the server fetches the subscription and imports its HTTP/SOCKS5 nodes. The proxy address must be reachable from the deployment server. A proxy failure never falls back to direct access. Unconfigured accounts retain their existing network behavior. Active accounts cannot change proxies (HTTP 409); the next request recreates the context after a saved change. Keep the password blank only to preserve it with an unchanged server and username. Neither API responses nor logs expose it. Saving the exact configuration may adopt a server-observed result from the last five minutes in the same process, bound to the account, route, credentials and cookies. Changed/expired inputs never inherit success, and failed results remain failed. The test API accepts an optional `{"proxy":{"server":"socks5://your-user:your-password@proxy.example.com:1080"}}` body for a draft test; an empty body retains saved-proxy testing. The proxy test reports connectivity, egress IP and Muse session status separately; it does not prove generation capability or replace the account's browser test.
 
 ### 代理池导入、自动分配与轮换 / Proxy pool
 
@@ -406,6 +406,46 @@ POST   /admin/accounts/{account_id}/proxy/rotate
 ```
 
 `assign` 请求支持 `only_missing`、`allow_share` 和 `overwrite_manual`。默认不允许共享节点；`overwrite_manual=false` 时不会覆盖手动代理。删除仍被账号绑定的节点会返回 409，避免意外恢复默认网络。
+
+#### 代理订阅链接
+
+「代理订阅」卡片支持添加 `http://` 或 `https://` 订阅地址，服务端会立即拉取并解析以下内容：
+
+- Clash/Mihomo YAML 中的 `proxies` 节点；
+- sing-box JSON 中的 `outbounds` 节点；
+- Base64 编码的订阅文本；
+- 每行一个代理链接的纯文本。
+
+当前运行时只支持 HTTP、SOCKS5 和 SOCKS5h 节点，因此 VMess、VLESS、Trojan、Shadowsocks、HTTPS 代理端点等节点会被跳过，并在订阅状态中显示跳过数量。订阅本身可以是 HTTPS，代理节点必须是本项目可用的 HTTP/SOCKS5 入口。
+
+添加后可以立即刷新，也可以在后台按订阅设置的间隔自动刷新（默认 60 分钟）。刷新采用条件请求，节点按地址和用户名去重；同一个节点来自多个订阅时会保留来源关系。订阅被移除的未绑定节点会被清理；仍被账号绑定的节点会先停用，并在账号空闲时自动轮换到其他健康节点，避免回退直连。节点认证变化时，空闲账号会立即同步新凭据；忙碌账号保留当前任务使用的代理快照，任务结束后的下一次领取前再同步。刷新后勾选“自动分配给未配置账号”的订阅会按现有的一对一规则分配空闲节点，手动导入节点不会被覆盖。
+
+默认拒绝订阅地址解析到本机、内网、链路本地或保留地址，并逐跳校验重定向。只有在可信内网订阅场景才设置 `MUSE2API_PROXY_SUBSCRIPTION_ALLOW_PRIVATE=1`。订阅下载有超时和大小上限，相关环境变量见 `.env.example`。订阅地址可能包含访问令牌，管理接口只返回脱敏后的域名提示，不返回原始 URL 或节点密码。
+
+订阅原始 URL、节点地址与认证信息分别保存在本机 `data/proxy-subscriptions.json` 和 `data/proxy-pool.json`，应像 `data/accounts.json` 一样保护，不要提交或公开备份。
+
+代理订阅 API（均需鉴权）：
+
+```http
+GET    /admin/proxy-subscriptions
+POST   /admin/proxy-subscriptions
+PATCH  /admin/proxy-subscriptions/{subscription_id}
+DELETE /admin/proxy-subscriptions/{subscription_id}
+POST   /admin/proxy-subscriptions/{subscription_id}/refresh
+```
+
+添加请求示例：
+
+```json
+{
+  "url": "https://provider.example/subscribe?token=your-token",
+  "label": "主力节点",
+  "interval_minutes": 60,
+  "enabled": true,
+  "auto_assign": true,
+  "refresh_now": true
+}
+```
 
 ---
 
