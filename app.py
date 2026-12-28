@@ -21,6 +21,7 @@ OpenAI 兼容:
   GET/POST /admin/proxy-subscriptions
   PATCH/DELETE /admin/proxy-subscriptions/{subscription_id}
   POST   /admin/proxy-subscriptions/{subscription_id}/refresh
+  POST   /admin/proxy-pool/{proxy_id}/region
   GET    /admin/extension           （浏览器扩展 zip，用来取 cookie）
   GET    /admin/cookie-helper       （命令行取 cookie 脚本，进阶）
 """
@@ -73,6 +74,7 @@ from store import (
 )
 from generation_timing import QueuePolicy, QueueSettings, TaskTiming
 from proxy import (ProxySubscriptionError, fetch_proxy_subscription,
+                   is_supported_muse_region, normalize_region_code,
                    normalize_server, parse_proxy_pool_text,
                    parse_proxy_subscription, request_proxy_context,
                    split_proxy_url, validate_subscription_url)
@@ -222,6 +224,10 @@ class AccountPoolManager:
                 self.store, "rotate_orphaned_proxy_accounts", None)
             if rotate_orphans:
                 rotate_orphans(exclude_ids=self.busy_accounts)
+            rotate_region = getattr(
+                self.store, "rotate_unsupported_region_accounts", None)
+            if rotate_region:
+                rotate_region(exclude_ids=self.busy_accounts)
             reconcile = getattr(self.store, "reconcile_proxy_pool_accounts", None)
             if reconcile:
                 reconcile(exclude_ids=self.busy_accounts)
@@ -329,6 +335,9 @@ def _account_operation(aid: str):
         rotate_orphans = getattr(store, "rotate_orphaned_proxy_accounts", None)
         if rotate_orphans:
             rotate_orphans(exclude_ids=ACCOUNT_POOL.busy_accounts)
+        rotate_region = getattr(store, "rotate_unsupported_region_accounts", None)
+        if rotate_region:
+            rotate_region(exclude_ids=ACCOUNT_POOL.busy_accounts)
         reconcile = getattr(store, "reconcile_proxy_pool_accounts", None)
         if reconcile:
             reconcile(exclude_ids=ACCOUNT_POOL.busy_accounts)
@@ -2898,6 +2907,8 @@ def _apply_proxy_subscription_refresh(sid: str, items: list[dict],
                 "account_id": aid,
                 **{key: value for key, value in result.items() if key != "account"},
             })
+        rotations.extend(store.rotate_unsupported_region_accounts(
+            exclude_ids=ACCOUNT_POOL.busy_accounts))
         assignment = None
         if auto_assign and CFG.proxy_pool_auto_assign:
             assignment = store.assign_proxy_pool(
@@ -2989,6 +3000,52 @@ def _refresh_proxy_subscription_sync(sid: str, *, force: bool = False) -> dict:
         _PROXY_SUBSCRIPTION_REFRESH_LOCK.release()
 
 
+def _probe_proxy_exit_region(proxy: dict) -> dict:
+    """Resolve the exit country through the proxy; never expose credentials."""
+    import ipaddress
+    import requests
+
+    endpoints = (
+        ("https://ipwho.is/",
+         lambda data: (data.get("ip"), data.get("country_code"))),
+        ("https://ipapi.co/json/",
+         lambda data: (data.get("ip"), data.get("country_code"))),
+        ("https://api.country.is/",
+         lambda data: (data.get("ip"), data.get("country"))),
+    )
+    for url, extractor in endpoints:
+        try:
+            with request_proxy_context(proxy) as proxy_options, \
+                    requests.Session() as session:
+                session.trust_env = False
+                response = session.get(
+                    url, timeout=(5, 10), allow_redirects=False, **proxy_options)
+            if response.status_code != 200:
+                continue
+            data = response.json()
+            if isinstance(data, dict) and data.get("success") is False:
+                continue
+            raw_ip, raw_country = extractor(data if isinstance(data, dict) else {})
+            code = normalize_region_code(raw_country)
+            if not code:
+                continue
+            exit_ip = ""
+            if raw_ip:
+                try:
+                    exit_ip = str(ipaddress.ip_address(str(raw_ip)))
+                except ValueError:
+                    exit_ip = ""
+            return {
+                "region_code": code,
+                "region_supported": is_supported_muse_region(code),
+                "exit_ip": exit_ip,
+                "source": url,
+            }
+        except (requests.RequestException, ValueError, KeyError, TypeError):
+            continue
+    raise MuseProxyError("代理地区检测失败，请检查代理连通性或稍后重试")
+
+
 @app.get("/admin/proxy-pool")
 def get_proxy_pool(_=Depends(auth)):
     return store.list_proxy_pool()
@@ -3017,6 +3074,8 @@ def import_proxy_pool(req: ProxyPoolImportRequest, _=Depends(auth)):
     with ACCOUNT_POOL.cond:
         result = store.import_proxy_pool(
             items, protected_account_ids=ACCOUNT_POOL.busy_accounts)
+        rotations = store.rotate_unsupported_region_accounts(
+            exclude_ids=ACCOUNT_POOL.busy_accounts)
         assignment = None
         if req.auto_assign and CFG.proxy_pool_auto_assign:
             assignment = store.assign_proxy_pool(
@@ -3025,9 +3084,54 @@ def import_proxy_pool(req: ProxyPoolImportRequest, _=Depends(auth)):
                 exclude_ids=ACCOUNT_POOL.busy_accounts,
             )
     response = {**result, **store.list_proxy_pool()}
+    if rotations:
+        response["rotations"] = rotations
     if assignment is not None:
         response["assignment"] = assignment
     return response
+
+
+@app.post("/admin/proxy-pool/{pid}/region")
+def probe_proxy_pool_region(pid: str, _=Depends(auth)):
+    with ACCOUNT_POOL.cond:
+        entry = store.get_proxy_pool_entry(pid)
+        if not entry:
+            raise HTTPException(404, "代理池节点不存在")
+        if any(account.get("proxy_pool_id") == pid
+               and account["id"] in ACCOUNT_POOL.busy_accounts
+               for account in store.accounts):
+            raise HTTPException(409, "代理节点正被忙碌账号使用，请稍后再检测地区")
+        proxy = store._pool_proxy(entry)
+    try:
+        result = _probe_proxy_exit_region(proxy)
+    except MuseProxyError as exc:
+        store.set_proxy_pool_region(pid, error=str(exc))
+        raise HTTPException(502, str(exc)) from None
+    updated = store.set_proxy_pool_region(
+        pid,
+        region_code=result["region_code"],
+        exit_ip=result.get("exit_ip") or "",
+    )
+    if not updated:
+        raise HTTPException(404, "代理池节点不存在")
+    rotations = []
+    assignment = None
+    with ACCOUNT_POOL.cond:
+        rotations = store.rotate_unsupported_region_accounts(
+            exclude_ids=ACCOUNT_POOL.busy_accounts)
+        if result.get("region_supported") and CFG.proxy_pool_auto_assign:
+            assignment = store.assign_proxy_pool(
+                only_missing=True,
+                allow_share=False,
+                exclude_ids=ACCOUNT_POOL.busy_accounts,
+            )
+    return {
+        "ok": True,
+        **result,
+        "rotations": rotations,
+        "assignment": assignment,
+        **store.list_proxy_pool(),
+    }
 
 
 @app.get("/admin/proxy-subscriptions")

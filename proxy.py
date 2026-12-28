@@ -91,6 +91,153 @@ _SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://")
 _CLASH_PROXIES_RE = re.compile(r"(?m)^\s*proxies\s*:")
 
 
+_EU_MEMBER_CODES = frozenset((
+    "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR", "DE",
+    "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL", "PL", "PT",
+    "RO", "SK", "SI", "ES", "SE",
+))
+MUSE_SUPPORTED_REGION_CODES = frozenset((
+    "US", "CA", "MX", "BR",
+    "GB", "CH", "NO", "IS", "LI",
+    "JP", "KR", "TW", "HK", "SG", "AE", "SA", "QA", "KW", "OM",
+    "BH", "IL", "IN",
+    "AU", "NZ", "EU",
+)) | _EU_MEMBER_CODES
+
+# Country/region names and common abbreviations used by subscription providers.
+# Ambiguous names such as "Europe" or "America" are deliberately not accepted.
+_MUSE_REGION_ALIASES = {
+    "US": ("US", "USA", "United States", "United States of America", "美国", "美利坚"),
+    "CA": ("CA", "CAN", "Canada", "加拿大"),
+    "MX": ("MX", "MEX", "Mexico", "墨西哥"),
+    "BR": ("BR", "BRA", "Brazil", "巴西"),
+    "GB": ("GB", "GBR", "UK", "United Kingdom", "Great Britain", "Britain",
+           "England", "英国", "英格兰", "大不列颠"),
+    "CH": ("CH", "CHE", "Switzerland", "瑞士"),
+    "NO": ("NO", "NOR", "Norway", "挪威"),
+    "IS": ("IS", "ISL", "Iceland", "冰岛"),
+    "LI": ("LI", "LIE", "Liechtenstein", "列支敦士登"),
+    "AT": ("AT", "AUT", "Austria", "奥地利"),
+    "BE": ("BE", "BEL", "Belgium", "比利时"),
+    "BG": ("BG", "BGR", "Bulgaria", "保加利亚"),
+    "HR": ("HR", "HRV", "Croatia", "克罗地亚"),
+    "CY": ("CY", "CYP", "Cyprus", "塞浦路斯"),
+    "CZ": ("CZ", "CZE", "Czechia", "Czech Republic", "捷克"),
+    "DK": ("DK", "DNK", "Denmark", "丹麦"),
+    "EE": ("EE", "EST", "Estonia", "爱沙尼亚"),
+    "FI": ("FI", "FIN", "Finland", "芬兰"),
+    "FR": ("FR", "FRA", "France", "法国"),
+    "DE": ("DE", "DEU", "Germany", "德国"),
+    "GR": ("GR", "GRC", "Greece", "希腊"),
+    "HU": ("HU", "HUN", "Hungary", "匈牙利"),
+    "IE": ("IE", "IRL", "Ireland", "爱尔兰"),
+    "IT": ("IT", "ITA", "Italy", "意大利"),
+    "LV": ("LV", "LVA", "Latvia", "拉脱维亚"),
+    "LT": ("LT", "LTU", "Lithuania", "立陶宛"),
+    "LU": ("LU", "LUX", "Luxembourg", "卢森堡"),
+    "MT": ("MT", "MLT", "Malta", "马耳他"),
+    "NL": ("NL", "NLD", "Netherlands", "Holland", "荷兰"),
+    "PL": ("PL", "POL", "Poland", "波兰"),
+    "PT": ("PT", "PRT", "Portugal", "葡萄牙"),
+    "RO": ("RO", "ROU", "Romania", "罗马尼亚"),
+    "SK": ("SK", "SVK", "Slovakia", "Slovak Republic", "斯洛伐克"),
+    "SI": ("SI", "SVN", "Slovenia", "斯洛文尼亚"),
+    "ES": ("ES", "ESP", "Spain", "西班牙"),
+    "SE": ("SE", "SWE", "Sweden", "瑞典"),
+    "EU": ("EU", "European Union", "欧盟"),
+    "JP": ("JP", "JPN", "Japan", "日本"),
+    "KR": ("KR", "KOR", "South Korea", "Republic of Korea", "韩国", "南韩"),
+    "TW": ("TW", "TWN", "Taiwan", "台湾", "台灣"),
+    "HK": ("HK", "HKG", "Hong Kong", "香港"),
+    "SG": ("SG", "SGP", "Singapore", "新加坡", "狮城"),
+    "AE": ("AE", "ARE", "UAE", "United Arab Emirates", "阿联酋",
+           "阿拉伯联合酋长国"),
+    "SA": ("SA", "SAU", "Saudi Arabia", "沙特", "沙特阿拉伯"),
+    "QA": ("QA", "QAT", "Qatar", "卡塔尔"),
+    "KW": ("KW", "KWT", "Kuwait", "科威特"),
+    "OM": ("OM", "OMN", "Oman", "阿曼"),
+    "BH": ("BH", "BHR", "Bahrain", "巴林"),
+    "IL": ("IL", "ISR", "Israel", "以色列"),
+    "IN": ("IN", "IND", "India", "印度"),
+    "AU": ("AU", "AUS", "Australia", "澳大利亚", "澳洲"),
+    "NZ": ("NZ", "NZL", "New Zealand", "新西兰"),
+}
+_REGION_CODE_ALIASES = {
+    "UK": "GB", "GBR": "GB", "USA": "US", "CAN": "CA", "MEX": "MX",
+    "BRA": "BR", "CHE": "CH", "NOR": "NO", "ISL": "IS", "LIE": "LI",
+    "AUT": "AT", "BEL": "BE", "BGR": "BG", "HRV": "HR", "CYP": "CY",
+    "CZE": "CZ", "DNK": "DK", "EST": "EE", "FIN": "FI", "FRA": "FR",
+    "DEU": "DE", "GRC": "GR", "HUN": "HU", "IRL": "IE", "ITA": "IT",
+    "LVA": "LV", "LTU": "LT", "LUX": "LU", "MLT": "MT", "NLD": "NL",
+    "POL": "PL", "PRT": "PT", "ROU": "RO", "SVK": "SK", "SVN": "SI",
+    "ESP": "ES", "SWE": "SE", "JPN": "JP", "KOR": "KR", "TWN": "TW",
+    "HKG": "HK", "SGP": "SG", "ARE": "AE", "SAU": "SA", "QAT": "QA",
+    "KWT": "KW", "OMN": "OM", "BHR": "BH", "ISR": "IL", "IND": "IN",
+    "AUS": "AU", "NZL": "NZ",
+}
+_AMBIGUOUS_REGION_CODES = frozenset((
+    "AT", "BE", "IL", "IN", "IS", "IT", "NO", "OM", "SA", "AU", "US",
+))
+
+
+def normalize_region_code(value: str | None) -> str:
+    """Normalize an ISO country/region code and common UK/USA aliases."""
+    raw = str(value or "").strip().upper()
+    if not raw:
+        return ""
+    raw = _REGION_CODE_ALIASES.get(raw, raw)
+    return raw if len(raw) == 2 and raw.isalpha() else ""
+
+
+def _flag_region_code(text: str) -> str:
+    for index in range(max(0, len(text) - 1)):
+        first = ord(text[index]) - 0x1F1E6
+        second = ord(text[index + 1]) - 0x1F1E6
+        if 0 <= first < 26 and 0 <= second < 26:
+            return chr(65 + first) + chr(65 + second)
+    return ""
+
+
+def infer_proxy_region(label: str | None) -> str:
+    """Infer a region code from a node label without network access."""
+    text = str(label or "").strip()
+    if not text:
+        return ""
+    flagged = _flag_region_code(text)
+    if flagged:
+        return flagged
+    if len(text) == 2 and text.isalpha():
+        exact = text.upper()
+        if exact not in _AMBIGUOUS_REGION_CODES or text == exact:
+            return normalize_region_code(exact)
+    lower = text.lower()
+    aliases = sorted(
+        ((alias, code) for code, names in _MUSE_REGION_ALIASES.items()
+         for alias in names),
+        key=lambda item: len(item[0]),
+        reverse=True,
+    )
+    for alias, code in aliases:
+        needle = alias.lower()
+        if needle.isascii():
+            if len(alias) == 2 and alias in _AMBIGUOUS_REGION_CODES:
+                if not re.search(
+                        rf"(?<![A-Za-z]){re.escape(alias)}(?![A-Za-z])", text):
+                    continue
+            elif not re.search(
+                    rf"(?<![a-z]){re.escape(needle)}(?![a-z])", lower):
+                continue
+            return code
+        elif needle in lower:
+            return code
+    return ""
+
+
+def is_supported_muse_region(value: str | None) -> bool:
+    code = normalize_region_code(value)
+    return bool(code and code in MUSE_SUPPORTED_REGION_CODES)
+
+
 def _subscription_proxy(scheme: str, host: str, port, username="", password="",
                         label: str = "") -> dict | None:
     scheme = str(scheme or "").strip().lower()

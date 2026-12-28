@@ -387,6 +387,20 @@ JP-1 | socks5h://user:password@proxy-jp.example.com:1080
 
 导入后可以点击 **自动分配未配置账号**，系统按“一个代理节点对应一个账号”的方式分配，优先使用未占用、健康且使用次数较少的节点。勾选 **导入后自动分配** 时，新导入且没有显式设置代理的账号也会自动绑定空闲节点。账号原有手动代理不会被自动分配覆盖；需要重新分配时使用 **重新均衡**，仍会保留手动代理。
 
+**地区白名单：** 自动分配和手动轮换只会使用 Muse 当前支持地区的节点。允许的国家/地区代码为：
+
+```text
+US CA MX BR
+GB CH NO IS LI
+AT BE BG HR CY CZ DK EE FI FR DE GR HU IE IT LV LT LU MT NL PL PT RO SK SI ES SE
+JP KR TW HK SG AE SA QA KW OM BH IL IN
+AU NZ
+```
+
+`EU` 可作为欧盟节点的标签。节点标签会识别常见国家代码、英文名、中文名和国旗 Emoji；例如 `US-01`、`🇯🇵 Tokyo`、`德国 02`、`香港 IPLC`。未识别或不在白名单的节点不会被自动分配，也不会被轮换选中。对没有地区标签的节点，可在管理页点击 **检测地区**，服务端会通过该代理访问公开出口地区检测服务并记录实际国家代码。检测结果来自代理出口，不使用服务器自身 IP。印度节点按 Muse 的地区列表保留，但 Muse 在印度目前仅支持 iPhone 应用和 WhatsApp，Web/API 实际可用性仍需测试。
+
+地区检测接口为 `POST /admin/proxy-pool/{proxy_id}/region`；检测结果会写入代理池节点，后续分配和轮换会自动使用。检测失败不会把未知节点当作支持地区。
+
 每个绑定账号会保存 `proxy_pool_id`，因此代理池文件与账号代理配置可以对应起来。代理节点发生连接失败、认证失败或浏览器上下文创建失败时，节点进入冷却（默认 10 分钟，连续失败指数退避，最长 1 小时），下一次生成请求会优先换到未占用的健康节点；没有可用节点时不会回退直连。成功使用代理或通过代理测试会清除冷却。
 
 代理池 API（均需鉴权）：
@@ -396,6 +410,7 @@ GET    /admin/proxy-pool
 POST   /admin/proxy-pool/import
 POST   /admin/proxy-pool/assign
 DELETE /admin/proxy-pool/{proxy_id}
+POST   /admin/proxy-pool/{proxy_id}/region
 POST   /admin/accounts/{account_id}/proxy/rotate
 ```
 

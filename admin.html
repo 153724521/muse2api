@@ -848,6 +848,7 @@
       <div class="hint">
         每行一个代理，格式 <code>标签 | http://user:pass@host:port</code>，也支持
         <code>socks5://</code> 与 <code>socks5h://</code>。默认一个节点只分配给一个账号；
+        仅分配 Muse 支持地区的节点：节点标签应包含国家/地区代码或名称，未识别的节点可点击“检测地区”通过代理出口确认。
         节点失败会进入冷却，并在下次生成时自动轮换到未占用的健康节点。
       </div>
       <textarea id="proxyPoolText" rows="4" placeholder="US-1 | http://user:pass@proxy.example.com:8080&#10;JP-1 | socks5h://user:pass@proxy.example.com:1080"></textarea>
@@ -2714,16 +2715,25 @@ function renderProxyPool(){
     const sourceLine = sources.length
       ? `<div class="mono" style="font-size:10px;color:var(--muted)">来源：${sources.join('、')}</div>`
       : '';
+    const region = p.region_code
+      ? `<span class="badge ${p.region_supported ? 'ok' : 'warn'}" title="${esc(p.region_source === 'probe' ? '代理出口检测' : '节点标签识别')}">${esc(p.region_code)}${p.region_supported ? '' : ' 不支持'}</span>`
+      : '<span class="badge warn">地区未识别</span>';
+    const regionLine = `<div class="mono" style="font-size:10px;color:var(--muted);margin-top:2px">地区：${region}${p.exit_ip ? ' · ' + esc(p.exit_ip) : ''}${p.region_error ? `<span title="${esc(p.region_error)}"> · 检测失败</span>` : ''}</div>`;
     const health = p.cooldown_left > 0
       ? `<span class="badge warn" title="${esc(p.last_error || '')}">冷却 ${fmtCooldownLeft(p.cooldown_left)}</span>`
-      : p.healthy ? '<span class="badge ok">可用</span>' : '<span class="badge mute">停用</span>';
+      : p.healthy ? '<span class="badge ok">可用</span>'
+      : p.enabled ? '<span class="badge warn">地区排除</span>'
+      : '<span class="badge mute">停用</span>';
     const fail = p.fail_count ? `<div class="mono" style="font-size:10px;color:var(--muted)">失败 ${p.fail_count} 次</div>` : '';
     return `<tr>
-      <td><b>${esc(p.label)}</b><div class="mono">${esc(p.id)}</div>${sourceLine}</td>
+      <td><b>${esc(p.label)}</b><div class="mono">${esc(p.id)}</div>${sourceLine}${regionLine}</td>
       <td class="mono">${esc(p.server)}${p.username ? '<div style="color:var(--muted)">用户：' + esc(p.username) + '</div>' : ''}</td>
       <td>${names}</td>
       <td>${health}${fail}</td>
-      <td><button class="ghost mini" onclick="deletePoolProxy('${p.id}')">删除</button></td>
+      <td>
+        <button class="ghost mini" onclick="probePoolProxyRegion('${p.id}')">检测地区</button>
+        <button class="ghost mini" onclick="deletePoolProxy('${p.id}')">删除</button>
+      </td>
     </tr>`;
   }).join('');
 }
@@ -2928,6 +2938,21 @@ async function deletePoolProxy(pid){
     loadProxyPool();
   }catch(e){
     toast('删除失败：' + e.message, 'bad');
+  }
+}
+
+async function probePoolProxyRegion(pid){
+  toast('正在通过代理检测出口地区…');
+  try{
+    const r = await api('/admin/proxy-pool/' + encodeURIComponent(pid) + '/region', {method:'POST'});
+    toast(
+      `出口地区：${r.region_code}` + (r.region_supported ? '（Muse 支持）' : '（Muse 不支持，已排除）'),
+      r.region_supported ? 'ok' : 'warn',
+    );
+    loadProxyPool();
+  }catch(e){
+    toast('地区检测失败：' + e.message, 'bad');
+    loadProxyPool();
   }
 }
 

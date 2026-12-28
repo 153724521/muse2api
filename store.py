@@ -12,7 +12,8 @@ import time
 import uuid
 from urllib.parse import urlsplit
 
-from proxy import public_proxy
+from proxy import (infer_proxy_region, is_supported_muse_region,
+                   normalize_region_code, public_proxy)
 
 _LOCK = threading.RLock()
 
@@ -197,6 +198,23 @@ class Store:
             entry.setdefault("subscription_ids", [])
             entry.setdefault("account_sync_pending", False)
             entry.setdefault("account_sync_note", "")
+            entry.setdefault("region_code", "")
+            entry.setdefault("region_source", "")
+            entry.setdefault("region_checked_at", None)
+            entry.setdefault("region_error", "")
+            entry.setdefault("exit_ip", "")
+            if not entry.get("region_code"):
+                inferred = infer_proxy_region(entry.get("label") or "")
+                if inferred:
+                    entry["region_code"] = inferred
+                    entry["region_source"] = "label"
+            else:
+                entry["region_code"] = (
+                    normalize_region_code(entry.get("region_code"))
+                    or str(entry.get("region_code") or "").strip().upper()
+                )
+            entry["region_supported"] = is_supported_muse_region(
+                entry.get("region_code"))
         self.proxy_pool = [p for p in self.proxy_pool
                            if isinstance(p, dict) and p.get("server")]
         raw_subscriptions = _read(cfg.proxy_subscriptions_file, [])
@@ -317,6 +335,27 @@ class Store:
     def _pool_identity(server: str, username: str = "") -> tuple[str, str]:
         return str(server or "").strip().lower(), str(username or "")
 
+    @staticmethod
+    def _apply_label_region(entry: dict, label: str,
+                            clear_unknown: bool = False) -> bool:
+        if entry.get("region_source") == "probe":
+            return False
+        inferred = infer_proxy_region(label)
+        if inferred:
+            changed = entry.get("region_code") != inferred
+            entry["region_code"] = inferred
+            entry["region_source"] = "label"
+            entry["region_supported"] = is_supported_muse_region(inferred)
+            entry["region_error"] = ""
+            return changed
+        if clear_unknown and entry.get("region_source") == "label":
+            changed = bool(entry.get("region_code"))
+            entry["region_code"] = ""
+            entry["region_source"] = ""
+            entry["region_supported"] = False
+            return changed
+        return False
+
     def list_proxy_pool(self) -> dict:
         with _LOCK:
             now = int(time.time())
@@ -336,7 +375,9 @@ class Store:
             proxies = []
             for entry in self.proxy_pool:
                 cooldown_left = max(0, int(entry.get("cooldown_until") or 0) - now)
-                healthy = bool(entry.get("enabled", True)) and cooldown_left == 0
+                healthy = (bool(entry.get("enabled", True))
+                           and cooldown_left == 0
+                           and entry.get("region_supported") is True)
                 proxies.append({
                     "id": entry["id"],
                     "label": entry.get("label") or entry["id"],
@@ -361,6 +402,12 @@ class Store:
                         for sid in (entry.get("subscription_ids") or [])
                         if sid in subscription_labels
                     ],
+                    "region_code": entry.get("region_code") or "",
+                    "region_supported": bool(entry.get("region_supported")),
+                    "region_source": entry.get("region_source") or "",
+                    "region_checked_at": entry.get("region_checked_at"),
+                    "region_error": entry.get("region_error") or "",
+                    "exit_ip": entry.get("exit_ip") or "",
                     "assigned_accounts": assignments.get(entry["id"], []),
                 })
             stats = {
@@ -369,8 +416,15 @@ class Store:
                 "healthy": sum(1 for p in proxies if p["healthy"]),
                 "cooling": sum(1 for p in proxies if p["cooldown_left"] > 0),
                 "assigned": sum(1 for p in proxies if p["assigned_accounts"]),
+                "supported_regions": sum(1 for p in proxies if p["region_supported"]),
             }
             return {"proxies": proxies, "stats": stats}
+
+    def get_proxy_pool_entry(self, pid: str) -> dict | None:
+        with _LOCK:
+            entry = next((item for item in self.proxy_pool
+                          if item["id"] == pid), None)
+            return dict(entry) if entry else None
 
     @staticmethod
     def _public_subscription(subscription: dict, now: int | None = None) -> dict:
@@ -654,6 +708,8 @@ class Store:
                 existing = by_key.get(key)
                 if existing:
                     changed = False
+                    label_changed = bool(
+                        label and existing.get("label") != label)
                     if subscription_id:
                         source_ids = existing.setdefault("subscription_ids", [])
                         if subscription_id not in source_ids:
@@ -671,6 +727,10 @@ class Store:
                         if label and existing.get("label") != label:
                             existing["label"] = label
                             changed = True
+                        if label:
+                            changed |= self._apply_label_region(
+                                existing, label,
+                                clear_unknown=label_changed)
                         if not existing.get("enabled", True):
                             existing["enabled"] = True
                             existing["cooldown_until"] = 0
@@ -687,6 +747,10 @@ class Store:
                         if label and existing.get("label") != label:
                             existing["label"] = label
                             changed = True
+                        if label:
+                            changed |= self._apply_label_region(
+                                existing, label,
+                                clear_unknown=label_changed)
                         if not existing.get("enabled", True):
                             existing["enabled"] = True
                             changed = True
@@ -697,6 +761,8 @@ class Store:
                     if changed:
                         updated += 1
                     continue
+                explicit_region = normalize_region_code(item.get("region_code"))
+                region_code = explicit_region or infer_proxy_region(label)
                 entry = {
                     "id": "px_" + uuid.uuid4().hex[:12],
                     "label": label or f"proxy-{len(self.proxy_pool) + 1}",
@@ -716,6 +782,13 @@ class Store:
                     "subscription_ids": [subscription_id] if subscription_id else [],
                     "account_sync_pending": False,
                     "account_sync_note": "",
+                    "region_code": region_code,
+                    "region_supported": is_supported_muse_region(region_code),
+                    "region_source": ("probe" if explicit_region
+                                      else ("label" if region_code else "")),
+                    "region_checked_at": None,
+                    "region_error": "",
+                    "exit_ip": "",
                 }
                 self.proxy_pool.append(entry)
                 by_key[key] = entry
@@ -875,7 +948,13 @@ class Store:
                     continue
                 if only_missing:
                     if account.get("proxy"):
-                        continue
+                        pid = account.get("proxy_pool_id")
+                        if not pid:
+                            continue
+                        entry = next((p for p in self.proxy_pool
+                                      if p["id"] == pid), None)
+                        if entry and entry.get("region_supported") is True:
+                            continue
                 elif (account.get("proxy") and not account.get("proxy_pool_id")
                       and not overwrite_manual):
                     continue
@@ -893,6 +972,7 @@ class Store:
                     used.add(pid)
             candidates = [p for p in self.proxy_pool
                           if p.get("enabled", True)
+                          and p.get("region_supported") is True
                           and int(p.get("cooldown_until") or 0) <= now]
             assigned = unchanged = 0
             details = []
@@ -942,6 +1022,7 @@ class Store:
                               if a["id"] != aid and a.get("proxy_pool_id")}
             candidates = [p for p in self.proxy_pool
                           if p.get("enabled", True)
+                          and p.get("region_supported") is True
                           and int(p.get("cooldown_until") or 0) <= now
                           and p["id"] not in blocked
                           and p["id"] not in other_assigned]
@@ -984,6 +1065,52 @@ class Store:
                         "to_proxy_id": result.get("to_proxy_id"),
                     })
             return results
+
+    def rotate_unsupported_region_accounts(self,
+                                           exclude_ids: set[str] | list[str] | None = None
+                                           ) -> list[dict]:
+        """Move idle accounts off nodes whose exit region is not Muse-supported."""
+        with _LOCK:
+            protected = set(exclude_ids or ())
+            results = []
+            for account in list(self.accounts):
+                if account["id"] in protected:
+                    continue
+                entry = next((item for item in self.proxy_pool
+                              if item["id"] == account.get("proxy_pool_id")), None)
+                if not entry or entry.get("region_supported") is True:
+                    continue
+                result = self.rotate_account_proxy(account["id"])
+                if result.get("rotated"):
+                    results.append({
+                        "account_id": account["id"],
+                        "from_proxy_id": result.get("from_proxy_id"),
+                        "to_proxy_id": result.get("to_proxy_id"),
+                    })
+            return results
+
+    def set_proxy_pool_region(self, pid: str, *, region_code: str = "",
+                              exit_ip: str = "", error: str = "") -> dict | None:
+        with _LOCK:
+            entry = next((item for item in self.proxy_pool
+                          if item["id"] == pid), None)
+            if not entry:
+                return None
+            now = int(time.time())
+            entry["region_checked_at"] = now
+            if region_code:
+                code = normalize_region_code(region_code)
+                if not code:
+                    raise ValueError("地区代码必须是两位 ISO 国家/地区代码")
+                entry["region_code"] = code
+                entry["region_supported"] = is_supported_muse_region(code)
+                entry["region_source"] = "probe"
+                entry["region_error"] = ""
+                entry["exit_ip"] = str(exit_ip) if exit_ip else ""
+            else:
+                entry["region_error"] = str(error or "地区检测失败")[:240]
+            self._write_proxy_pool()
+            return dict(entry)
 
     def record_proxy_failure(self, aid: str, reason: str = "") -> dict | None:
         with _LOCK:
@@ -1048,7 +1175,15 @@ class Store:
         if not entry:
             return 1
         return 0 if (entry.get("enabled", True)
+                     and entry.get("region_supported") is True
                      and int(entry.get("cooldown_until") or 0) <= now) else 1
+
+    def _proxy_pool_region_ok(self, account: dict) -> bool:
+        pid = account.get("proxy_pool_id")
+        if not pid:
+            return True
+        entry = next((item for item in self.proxy_pool if item["id"] == pid), None)
+        return bool(entry and entry.get("region_supported") is True)
 
     VIDEO_WINDOW_SEC = 86400
     VIDEO_WEEKLY_COOLDOWN_SEC = 7 * 86400  # 命中过去/最近 7 天视频额度上限时冷却 7 天
@@ -1388,7 +1523,11 @@ class Store:
         exclude_ids: 需要排除的账号 ID 集合（例如正在被其他并发线程占用或本次已尝试失败的账号）。"""
         with _LOCK:
             now = time.time()
-            live = [a for a in self.accounts if a.get("enabled", True) and a.get("cookies")]
+            live = [
+                a for a in self.accounts
+                if a.get("enabled", True) and a.get("cookies")
+                and self._proxy_pool_region_ok(a)
+            ]
             if not live:
                 return None
             blocked = set(exclude_ids or [])

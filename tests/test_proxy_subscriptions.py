@@ -21,8 +21,41 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
     )
     import app
     import proxy as proxy_module
-    from proxy import (ProxySubscriptionError, parse_proxy_subscription,
-                       validate_subscription_url)
+    from proxy import (MUSE_SUPPORTED_REGION_CODES, ProxySubscriptionError,
+                       infer_proxy_region, is_supported_muse_region,
+                       parse_proxy_subscription, validate_subscription_url)
+
+    expected_regions = {
+        "US", "CA", "MX", "BR",
+        "GB", "CH", "NO", "IS", "LI",
+        "AT", "BE", "BG", "HR", "CY", "CZ", "DK", "EE", "FI", "FR",
+        "DE", "GR", "HU", "IE", "IT", "LV", "LT", "LU", "MT", "NL",
+        "PL", "PT", "RO", "SK", "SI", "ES", "SE",
+        "JP", "KR", "TW", "HK", "SG", "AE", "SA", "QA", "KW", "OM",
+        "BH", "IL", "IN", "AU", "NZ", "EU",
+    }
+    assert MUSE_SUPPORTED_REGION_CODES == expected_regions
+    for label, code, supported in (
+        ("US-Node", "US", True),
+        ("德国 01", "DE", True),
+        ("🇯🇵 Tokyo", "JP", True),
+        ("South Korea 01", "KR", True),
+        ("EU-01", "EU", True),
+        ("NO-01", "NO", True),
+        ("No.1 Node", "", False),
+        ("No", "", False),
+        ("Join us", "", False),
+        ("North Korea 01", "", False),
+        ("Unknown-Node", "", False),
+    ):
+        inferred = infer_proxy_region(label)
+        assert inferred == code, (label, inferred)
+        assert is_supported_muse_region(inferred) is supported, label
+    assert is_supported_muse_region("UK") and is_supported_muse_region("GB")
+    assert is_supported_muse_region("DE") and is_supported_muse_region("EU")
+    assert not is_supported_muse_region("RU")
+    assert not is_supported_muse_region("CN")
+    print("PASS: Muse region allowlist and label inference")
 
     clash = """proxies:
   - name: US-HTTP
@@ -133,9 +166,9 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
     assert created
     sid = subscription["id"]
     items = [
-        {"label": "Node-A", "server": "http://proxy-a.example:8080",
+        {"label": "US-Node-A", "server": "http://proxy-a.example:8080",
          "username": "a", "password": "pa"},
-        {"label": "Node-B", "server": "socks5h://proxy-b.example:1080",
+        {"label": "JP-Node-B", "server": "socks5h://proxy-b.example:1080",
          "username": "b", "password": "pb"},
     ]
     applied = app.store.apply_proxy_subscription(sid, items)
@@ -148,12 +181,21 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
     assert applied["added"] == 0 and len(app.store.proxy_pool) == 2, applied
     print("PASS: subscription nodes persist and deduplicate")
 
+    unknown = app.store.import_proxy_pool([{
+        "label": "Unknown-Node",
+        "server": "http://proxy-unknown.example:8080",
+        "username": "",
+        "password": "",
+    }])
+    assert unknown["added"] == 1
     account = app.store.add_account({"hatch_sess": "subscription-cookie"}, "sub-account")
     assigned = app.store.assign_proxy_pool(
         account_ids=[account["id"]], only_missing=True, allow_share=False)
     assert assigned["assigned"] == 1, assigned
     old_pid = app.store.get_account(account["id"])["proxy_pool_id"]
     old_entry = next(entry for entry in app.store.proxy_pool if entry["id"] == old_pid)
+    assert old_entry["region_supported"] is True, old_entry
+    assert old_entry["server"] != "http://proxy-unknown.example:8080"
     changed_items = [dict(item) for item in items]
     for item in changed_items:
         if item["server"] == old_entry["server"]:
@@ -185,7 +227,7 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
     app.CFG.proxy_subscription_allow_private = True
     payload = {
         "not_modified": False,
-        "content": "http://proxy-fake.example:8080\n",
+        "content": "US-Fake | http://proxy-fake.example:8080\n",
         "content_type": "text/plain",
         "etag": '"v1"',
         "last_modified": "",
@@ -222,7 +264,7 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
 
     payload.update({
         "not_modified": False,
-        "content": "http://proxy-fake-2.example:8080\n",
+        "content": "JP-Fake | http://proxy-fake-2.example:8080\n",
         "etag": '"v2"',
     })
     refreshed = app.refresh_proxy_subscription(api_sid)
@@ -231,7 +273,35 @@ with tempfile.TemporaryDirectory(prefix="muse-proxy-subscriptions-") as home:
         entry.get("server") == "http://proxy-fake-2.example:8080"
         for entry in app.store.list_proxy_pool()["proxies"]
     )
+    unknown_entry = next(entry for entry in app.store.proxy_pool
+                         if entry["server"] == "http://proxy-unknown.example:8080")
+    app.store.update_account(
+        account["id"],
+        proxy=app.store._pool_proxy(unknown_entry),
+        proxy_pool_id=unknown_entry["id"],
+    )
+    rotated = app.store.rotate_account_proxy(account["id"])
+    assert rotated["rotated"] and rotated["to_proxy_id"] != unknown_entry["id"]
+    assert app.store.get_account(account["id"])["proxy"]["server"] != unknown_entry["server"]
     print("PASS: subscription refresh replaces pool content")
+
+    original_probe = app._probe_proxy_exit_region
+    app._probe_proxy_exit_region = lambda proxy: {
+        "region_code": "US",
+        "region_supported": True,
+        "exit_ip": "203.0.113.10",
+        "source": "test",
+    }
+    try:
+        probed = app.probe_proxy_pool_region(unknown_entry["id"])
+    finally:
+        app._probe_proxy_exit_region = original_probe
+    assert probed["ok"] and probed["region_code"] == "US"
+    refreshed_unknown = app.store.get_proxy_pool_entry(unknown_entry["id"])
+    assert refreshed_unknown["region_supported"] is True
+    assert refreshed_unknown["region_source"] == "probe"
+    assert refreshed_unknown["exit_ip"] == "203.0.113.10"
+    print("PASS: explicit proxy region probe updates allocation metadata")
 
     next(
         item for item in app.store.proxy_subscriptions if item["id"] == api_sid
